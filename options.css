@@ -92,6 +92,7 @@ body:has(#history-settings:target) .nav-link[href='#history-settings'],
 body:has(#ai-settings:target) .nav-link[href='#ai-settings'],
 body:has(#reading-settings:target) .nav-link[href='#reading-settings'],
 body:has(#flashcard-settings:target) .nav-link[href='#flashcard-settings'],
+body:has(#anki-card-settings:target) .nav-link[href='#anki-card-settings'],
 body:has(#progress-settings:target) .nav-link[href='#progress-settings'],
 body:has(#setup-guide:target) .nav-link[href='#setup-guide'] { background: var(--rail-active); color: var(--rail-accent); }
 .sidebar-bottom { margin-top: auto; padding: 24px 10px 0; border-top: 1px solid #476166; }
@@ -159,11 +160,62 @@ input:disabled, select:disabled { color: var(--muted); cursor: default; }
 .check-row { display: flex; gap: 11px; align-items: flex-start; margin: 20px 0 0; font-size: 13px; cursor: pointer; }
 .check-row input { width: 17px; height: 17px; flex: 0 0 auto; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
 .check-row small { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.6; }
+.checkbox-label { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; font-size: 13px; font-weight: 450; line-height: 1.5; cursor: pointer; }
+.checkbox-label input[type='checkbox'] { width: 17px; height: 17px; flex: 0 0 auto; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
 h3 { font-size: 15px; font-weight: 550; }
 .tool-title { display: flex; align-items: center; margin-bottom: 22px; }
 .collection { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
 .collection-count { margin-top: 10px; font-size: 18px; font-weight: 550; letter-spacing: -.02em; }
 .collection-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+
+.anki-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.anki-preset-btn { min-height: 42px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500; transition: border-color .16s ease, background .16s ease, color .16s ease; }
+.anki-preset-btn:hover { border-color: var(--muted); background: var(--canvas); }
+.anki-preset-btn[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.anki-preset-copy { margin: 10px 0 22px; max-width: 70ch; }
+.anki-card-studio { display: grid; grid-template-columns: minmax(220px, 270px) minmax(0, 1fr); gap: 28px; align-items: start; }
+.anki-card-controls { min-width: 0; }
+.anki-card-controls h3 { margin-bottom: 14px; }
+.anki-subhead { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.anki-card-controls .field label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.anki-card-controls output { font-weight: 450; color: var(--muted); font-variant-numeric: tabular-nums; }
+.anki-card-controls input[type='range'] { width: 100%; min-height: 28px; margin: 2px 0; accent-color: var(--accent); cursor: pointer; }
+.anki-card-advanced { margin-top: 22px; border-top: 1px solid var(--line); }
+.anki-card-advanced summary { min-height: 44px; padding: 12px 0; font-size: 13px; font-weight: 550; cursor: pointer; }
+.anki-card-advanced > .field:first-of-type { margin-top: 6px; }
+.anki-reset-btn { width: 100%; margin-top: 16px; }
+.anki-card-preview-pane { position: sticky; top: 20px; min-width: 0; }
+.anki-preview-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.anki-flip-btn { min-height: 40px; padding: 8px 16px; font-size: 12px; }
+.anki-preview-stage { border: 1px solid var(--anki-card-line); border-radius: 9px; padding: 18px; text-align: center; --anki-card-bg: var(--surface); --anki-card-fg: var(--text); --anki-card-muted: var(--muted); --anki-card-line: var(--line); --anki-card-accent: var(--accent); --anki-card-mark-bg: color-mix(in srgb, var(--accent) 13%, transparent); --anki-jp-size: 28px; --anki-furi-size: 0.58em; --anki-romaji-size: 18px; --anki-en-size: 16px; --anki-jp-lh: 2.2; background: var(--anki-card-bg); color: var(--anki-card-fg); }
+.anki-preview-stage[data-card-theme='light'] { --anki-card-bg: #ffffff; --anki-card-fg: #1e2b27; --anki-card-muted: #576a63; --anki-card-line: #d7e1db; --anki-card-accent: #865714; --anki-card-mark-bg: rgba(134, 87, 20, 0.13); }
+.anki-preview-stage[data-card-theme='dark'] { --anki-card-bg: #182226; --anki-card-fg: #e6efeb; --anki-card-muted: #a2b7b1; --anki-card-line: #2e4246; --anki-card-accent: #e8bd72; --anki-card-mark-bg: rgba(232, 189, 114, 0.16); }
+.anki-pv-question { min-height: 240px; display: flex; flex-direction: column; justify-content: center; }
+.anki-pv-prompt { color: var(--anki-card-muted); font-size: 12px; line-height: 1.55; margin-bottom: 18px; }
+.anki-pv-jp { font-family: 'Hiragino Sans', 'Yu Gothic', 'Noto Sans CJK JP', 'Noto Sans JP', 'Onest', sans-serif; font-size: var(--anki-jp-size); font-weight: 500; line-height: var(--anki-jp-lh); line-break: strict; word-break: normal; }
+.anki-pv-jp ruby { ruby-align: center; ruby-position: over; }
+.anki-pv-jp rt { font-size: var(--anki-furi-size); font-weight: 450; color: var(--anki-card-fg); line-height: 1.3; }
+.anki-pv-jp mark { background: var(--anki-card-mark-bg); color: var(--anki-card-fg); border-bottom: 2px solid var(--anki-card-accent); border-radius: 3px 3px 0 0; padding: .04em .08em; }
+.anki-pv-romaji { margin-top: 10px; font-size: var(--anki-romaji-size); line-height: 1.6; color: var(--anki-card-muted); overflow-wrap: anywhere; }
+.anki-pv-romaji strong { color: var(--anki-card-fg); font-weight: 650; }
+.anki-pv-hints { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.anki-pv-hint-btn, .anki-pv-source-btn, .anki-pv-audio-btn { min-height: 38px; padding: 7px 12px; border: 1px solid var(--anki-card-line); border-radius: 6px; background: transparent; color: var(--anki-card-fg); font-size: 12px; font-weight: 500; }
+.anki-pv-hint-btn:hover, .anki-pv-source-btn:hover { border-color: var(--anki-card-accent); }
+.anki-pv-hint-btn[aria-pressed='true'] { border-color: var(--anki-card-accent); color: var(--anki-card-accent); font-weight: 600; }
+.anki-pv-audio-btn:disabled { cursor: default; opacity: .75; color: var(--anki-card-muted); }
+.anki-pv-headword { font-size: calc(var(--anki-jp-size) + 4px); font-weight: 600; }
+.anki-pv-reading-line { margin-top: 4px; font-size: 13px; color: var(--anki-card-muted); }
+.anki-pv-meaning { margin-top: 6px; font-size: calc(var(--anki-en-size) + 6px); font-weight: 650; line-height: 1.35; }
+.anki-pv-context { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--anki-card-line); }
+.anki-pv-context .anki-pv-jp { font-size: calc(var(--anki-jp-size) - 3px); }
+.anki-pv-translation { margin-top: 8px; font-size: var(--anki-en-size); line-height: 1.55; }
+.anki-pv-audio-wrap { margin-top: 14px; }
+.anki-pv-audio-copy { margin-top: 5px; font-size: 11px; color: var(--anki-card-muted); }
+.anki-pv-detail { margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--anki-card-line); font-size: 13px; color: var(--anki-card-muted); text-align: left; }
+.anki-pv-detail summary { cursor: pointer; min-height: 36px; padding: 6px 0; text-align: center; font-weight: 550; }
+.anki-pv-detail p { margin: 6px 0 4px; color: var(--anki-card-fg); line-height: 1.55; }
+.anki-pv-source-btn { width: 100%; margin-top: 14px; color: var(--anki-card-accent); font-weight: 600; }
+.anki-preview-status { margin-top: 10px; min-height: 22px; }
 
 .progress-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 7px; background: var(--surface); overflow: hidden; }
 .progress-stat { padding: 14px 16px; min-width: 0; }
@@ -270,6 +322,8 @@ h3 { font-size: 15px; font-weight: 550; }
   .settings-section { grid-template-columns: 1fr; gap: 22px; }
   .section-heading > p { max-width: 52ch; }
   .service-label { margin-top: 8px; }
+  .anki-card-studio { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .anki-card-preview-pane { position: static; order: -1; }
 }
 @media (max-width: 760px) {
   .progress-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -306,6 +360,7 @@ h3 { font-size: 15px; font-weight: 550; }
   .field-row .btn-secondary { justify-self: start; }
   .collection { flex-direction: column; align-items: flex-start; }
   .collection-actions { flex-direction: row; align-items: center; gap: 20px; }
+  .anki-presets { grid-template-columns: minmax(0, 1fr); }
   .save-bar { padding-inline: 20px; }
   .btn-primary { padding-inline: 16px; }
   .save-state { max-width: 16ch; line-height: 1.45; }

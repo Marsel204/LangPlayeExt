@@ -172,6 +172,24 @@ document.addEventListener('DOMContentLoaded', () => {
   const sentenceMeaning = document.getElementById('sentence-meaning');
   const cardScreenshot = document.getElementById('card-screenshot');
   const cardAudio = document.getElementById('card-audio');
+  const ankiCardFields = {
+    furigana: document.getElementById('anki-card-furigana'),
+    romaji: document.getElementById('anki-card-romaji'),
+    coverage: document.getElementById('anki-card-coverage'),
+    jpSize: document.getElementById('anki-card-jp-size'),
+    furiganaScale: document.getElementById('anki-card-furi-scale'),
+    romajiSize: document.getElementById('anki-card-romaji-size'),
+    enSize: document.getElementById('anki-card-en-size'),
+    lineHeight: document.getElementById('anki-card-line-height'),
+    appearance: document.getElementById('anki-card-appearance'),
+    questionLayout: document.getElementById('anki-card-layout'),
+    translation: document.getElementById('anki-card-translation'),
+    audioPosition: document.getElementById('anki-card-audio-position'),
+    grammarNote: document.getElementById('anki-card-grammar-note'),
+    sourceLink: document.getElementById('anki-card-source-link'),
+    updateExisting: document.getElementById('anki-card-update-existing'),
+    customTags: document.getElementById('anki-card-tags')
+  };
   const savedCardCounter = document.getElementById('saved-card-counter');
   
   const testServerBtn = document.getElementById('test-server-btn');
@@ -194,6 +212,72 @@ document.addEventListener('DOMContentLoaded', () => {
   let catalogPlaceholder = 'Load models to choose a provider';
   let activeRouterCheck = null;
 
+  function normalizeCardSettings(raw) {
+    if (globalThis.LinguaPlayAnkiCard?.normalizeAnkiCardSettings) {
+      return globalThis.LinguaPlayAnkiCard.normalizeAnkiCardSettings(raw);
+    }
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      furigana: src.furigana || 'always',
+      romaji: src.romaji || 'always',
+      coverage: src.coverage || 'sentence',
+      jpSize: Number(src.jpSize) || 28,
+      furiganaScale: Number(src.furiganaScale) || 58,
+      romajiSize: Number(src.romajiSize) || 18,
+      enSize: Number(src.enSize) || 16,
+      lineHeight: src.lineHeight || 'comfortable',
+      appearance: src.appearance || 'system',
+      questionLayout: src.questionLayout || 'sentence',
+      translation: src.translation || 'answer',
+      audioPosition: src.audioPosition || 'answer',
+      grammarNote: src.grammarNote !== false,
+      sourceLink: src.sourceLink !== false,
+      updateExisting: src.updateExisting !== false,
+      customTags: typeof src.customTags === 'string' ? src.customTags.trim() : ''
+    };
+  }
+
+  function applyCardSettingsToForm(raw) {
+    const s = normalizeCardSettings(raw);
+    if (ankiCardFields.furigana) ankiCardFields.furigana.value = s.furigana;
+    if (ankiCardFields.romaji) ankiCardFields.romaji.value = s.romaji;
+    if (ankiCardFields.coverage) ankiCardFields.coverage.value = s.coverage;
+    if (ankiCardFields.jpSize) ankiCardFields.jpSize.value = String(s.jpSize);
+    if (ankiCardFields.furiganaScale) ankiCardFields.furiganaScale.value = String(s.furiganaScale);
+    if (ankiCardFields.romajiSize) ankiCardFields.romajiSize.value = String(s.romajiSize);
+    if (ankiCardFields.enSize) ankiCardFields.enSize.value = String(s.enSize);
+    if (ankiCardFields.lineHeight) ankiCardFields.lineHeight.value = s.lineHeight;
+    if (ankiCardFields.appearance) ankiCardFields.appearance.value = s.appearance;
+    if (ankiCardFields.questionLayout) ankiCardFields.questionLayout.value = s.questionLayout;
+    if (ankiCardFields.translation) ankiCardFields.translation.value = s.translation;
+    if (ankiCardFields.audioPosition) ankiCardFields.audioPosition.value = s.audioPosition;
+    if (ankiCardFields.grammarNote) ankiCardFields.grammarNote.checked = s.grammarNote;
+    if (ankiCardFields.sourceLink) ankiCardFields.sourceLink.checked = s.sourceLink;
+    if (ankiCardFields.updateExisting) ankiCardFields.updateExisting.checked = s.updateExisting;
+    if (ankiCardFields.customTags) ankiCardFields.customTags.value = s.customTags;
+  }
+
+  function readCardSettingsFromForm() {
+    return normalizeCardSettings({
+      furigana: ankiCardFields.furigana?.value,
+      romaji: ankiCardFields.romaji?.value,
+      coverage: ankiCardFields.coverage?.value,
+      jpSize: ankiCardFields.jpSize?.value,
+      furiganaScale: ankiCardFields.furiganaScale?.value,
+      romajiSize: ankiCardFields.romajiSize?.value,
+      enSize: ankiCardFields.enSize?.value,
+      lineHeight: ankiCardFields.lineHeight?.value,
+      appearance: ankiCardFields.appearance?.value,
+      questionLayout: ankiCardFields.questionLayout?.value,
+      translation: ankiCardFields.translation?.value,
+      audioPosition: ankiCardFields.audioPosition?.value,
+      grammarNote: ankiCardFields.grammarNote ? ankiCardFields.grammarNote.checked !== false : true,
+      sourceLink: ankiCardFields.sourceLink ? ankiCardFields.sourceLink.checked !== false : true,
+      updateExisting: ankiCardFields.updateExisting ? ankiCardFields.updateExisting.checked !== false : true,
+      customTags: ankiCardFields.customTags?.value || ''
+    });
+  }
+
   // 1. Load saved settings
   chrome.storage.local.get([
     'linguaplay_9router_url',
@@ -210,6 +294,7 @@ document.addEventListener('DOMContentLoaded', () => {
     'linguaplay_sentence_meaning',
     'linguaplay_card_screenshot',
     'linguaplay_card_audio',
+    'linguaplay_anki_card_settings',
     'linguaplay_cards'
   ], (res) => {
     if (res.linguaplay_9router_url) routerUrl.value = res.linguaplay_9router_url;
@@ -226,12 +311,14 @@ document.addEventListener('DOMContentLoaded', () => {
     sentenceMeaning.checked = res.linguaplay_sentence_meaning !== false;
     cardScreenshot.checked = res.linguaplay_card_screenshot !== false;
     cardAudio.checked = res.linguaplay_card_audio !== false;
+    applyCardSettingsToForm(res.linguaplay_anki_card_settings);
 
     const cards = res.linguaplay_cards || [];
     savedCardCounter.textContent = `${cards.length} card${cards.length === 1 ? '' : 's'} in storage`;
     savedFormState = formState();
     updateSaveState();
     updateReadingPreview();
+    globalThis.LinguaPlayAnkiCardSettings?.syncFromForm?.();
     // Discovery is read-only and never opens a host-permission prompt on page load.
     void checkRouter(true, false);
   });
@@ -239,7 +326,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function formState() {
     return JSON.stringify([routerUrl.value.trim(), routerKey.value.trim(), routerModel.value.trim(), routerEffort.value, routerTokenBudget.value.trim(),
       serverUrl.value.trim(), autoStartServer.checked, ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
-      jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked]);
+      jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked, readCardSettingsFromForm()]);
   }
 
   function updateSaveState() {
@@ -271,6 +358,12 @@ document.addEventListener('DOMContentLoaded', () => {
   cardScreenshot.addEventListener('change', formChanged);
   cardAudio.addEventListener('change', formChanged);
   for (const field of [serverUrl, ankiDeck, ankiConnectUrl]) field.addEventListener('input', formChanged);
+  for (const [key, field] of Object.entries(ankiCardFields)) {
+    if (!field) continue;
+    const evt = ['jpSize', 'furiganaScale', 'romajiSize', 'enSize', 'customTags'].includes(key) ? 'input' : 'change';
+    field.addEventListener(evt, formChanged);
+    if (evt === 'input') field.addEventListener('change', formChanged);
+  }
   for (const id of ['open-setup-guide', 'nav-setup-guide']) {
     document.getElementById(id).addEventListener('click', () => { document.getElementById('setup-guide').open = true; });
   }
@@ -340,7 +433,8 @@ document.addEventListener('DOMContentLoaded', () => {
         linguaplay_jimaku_key: jimakuKey.value.trim(),
         linguaplay_sentence_meaning: sentenceMeaning.checked,
         linguaplay_card_screenshot: cardScreenshot.checked,
-        linguaplay_card_audio: cardAudio.checked
+        linguaplay_card_audio: cardAudio.checked,
+        linguaplay_anki_card_settings: readCardSettingsFromForm()
       };
       await allowEndpointAccess([endpoint.href, submittedValues.linguaplay_server_url, submittedValues.linguaplay_ankiconnect_url]);
     } catch (error) {

@@ -13,8 +13,31 @@ for (const [name, localFails, reply, expected] of [
   ['duplicate', false, {result: null, error: 'cannot create note because it is a duplicate'}, /Already in Anki · stored locally/],
 ]) {
   test('Quick Add reports durable outcomes: ' + name, async () => {
-    const s = storage({}, {fail: localFails});
-    const h = await create({}, {storage: s, fetch: async c => c.category === 'anki' ? response(reply) : response([[['translation']]])});
+    const s = storage(name === 'duplicate' ? {linguaplay_anki_card_settings: {updateExisting: false}} : {}, {fail: localFails});
+    let addedFields = null;
+    const h = await create({}, {
+      storage: s,
+      fetch: async c => {
+        if (c.category !== 'anki') return response([[['translation']]]);
+        const body = JSON.parse(c.options.body);
+        if (body.action === 'addNote') addedFields = body.params.note.fields;
+        if (name === 'Anki failed' && body.action === 'findNotes') return response({result: [], error: null});
+        if (name === 'duplicate') {
+          if (body.action === 'findNotes') return response({result: addedFields ? [55] : [], error: null});
+          if (body.action === 'notesInfo') {
+            return response({
+              result: [{
+                noteId: 55, modelName: 'Basic', tags: ['linguaplay'], cards: [550],
+                fields: {Front: {value: addedFields?.Front || ''}, Back: {value: addedFields?.Back || ''}}
+              }],
+              error: null
+            });
+          }
+          if (body.action === 'cardsInfo') return response({result: [{cardId: 550, deckName: 'LinguaPlay', note: 55}], error: null});
+        }
+        return response(reply);
+      }
+    });
     h.select('猫', '選んだ猫の文', {furigana: 'ねこ', romaji: 'neko'});
     h.renderSentenceTokens('次の字幕');
     await h.click('lp-quick-anki-btn');
@@ -32,8 +55,9 @@ test('card HTML highlights source text without splitting generated entities', as
   const h = await create({}, {fetch: async c => c.category === 'anki' ? response({result: 123}) : response([[['translation']]])});
   h.select('amp', '& amp');
   await h.click('lp-quick-anki-btn');
-  const note = JSON.parse(h.calls.find(c => c.category === 'anki').options.body).params.note;
-  assert.ok(note.fields.Back.includes('&amp; <b>amp</b>'));
+  const note = JSON.parse(h.calls.find(c => c.category === 'anki' && JSON.parse(c.options.body).action === 'addNote').options.body).params.note;
+  assert.ok(note.fields.Back.includes('&amp; <mark class="lp-anki-mark">amp</mark>'));
+  assert.ok(!note.fields.Back.includes('&<mark'));
 });
 
 test('Quick Add sends only fields to the worker, which owns Anki settings', async () => {
@@ -46,10 +70,10 @@ test('Quick Add sends only fields to the worker, which owns Anki settings', asyn
   await flush();
   assert.equal(h.elements.get('lp-quick-anki-btn').textContent, '✓ Added to Anki · stored locally');
   const requests = h.calls.filter(c => c.category === 'anki');
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].context, 'worker');
-  assert.equal(requests[0].url, 'http://localhost:8765/anki');
-  const {note} = JSON.parse(requests[0].options.body).params;
+  assert.deepEqual(requests.map(r => JSON.parse(r.options.body).action), ['findNotes', 'findNotes', 'addNote']);
+  assert.ok(requests.every(r => r.context === 'worker'));
+  assert.ok(requests.every(r => r.url === 'http://localhost:8765/anki'));
+  const {note} = JSON.parse(requests.find(r => JSON.parse(r.options.body).action === 'addNote').options.body).params;
   assert.equal(note.deckName, 'Configured deck');
   assert.equal(note.modelName, 'Basic');
   assert.deepEqual(note.tags, ['linguaplay', 'youtube']);
@@ -81,7 +105,7 @@ async function saveEnrichedCard(ai, {reading = {furigana: KANA, romaji: ROMAJI},
   await h.worker.drain();
   await flush();
   assert.equal(h.elements.get('lp-ai-anki-btn').textContent, '✓ Added to Anki · stored locally');
-  const request = h.calls.find(c => c.category === 'anki');
+  const request = h.calls.find(c => c.category === 'anki' && JSON.parse(c.options.body).action === 'addNote');
   assert.equal(request.context, 'worker');
   return {h, prompt, shown, card: h.storage.state.linguaplay_cards[0], note: JSON.parse(request.options.body).params.note};
 }
@@ -97,7 +121,7 @@ for (const [name, values] of [
     assert.ok(note.fields.Back.includes(EN));
     assert.equal(card.reading, KANA);
     assert.equal(card.romaji, ROMAJI);
-    assert.ok(note.fields.Front.includes('>neko</span>'));
+    assert.ok(note.fields.Front.includes('>neko</strong>'));
     assert.ok(!note.fields.Front.includes('ねこ (neko)'));
     assert.equal(card.meaning, 'cat [Role: Subject marked by が]');
   });
@@ -113,7 +137,7 @@ for (const [name, translation] of [
     assert.equal(card.sentence_en, '');
     assert.ok(!note.fields.Back.includes('[object Object]'));
     assert.ok(!note.fields.Back.includes('There is a cat.'));
-    assert.ok(!note.fields.Back.includes('font-size:0.9em'));
+    assert.ok(!note.fields.Back.includes('class="lp-anki-translation"'));
   });
 }
 

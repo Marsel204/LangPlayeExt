@@ -67,7 +67,13 @@ The **Start parser server when a video plays** checkbox controls the optional Ja
 3. In LinguaPlay Settings, enter that exact name in **Anki Target Deck Name**.
 4. Keep **AnkiConnect URL** at `http://127.0.0.1:8765` for Anki on this computer. Change it only if your AnkiConnect installation uses another address.
 5. Click **Test AnkiConnect**, then **Save Settings**.
-6. Click a word in a YouTube subtitle and choose **Quick Add to Anki**. After an AI breakdown, you can also use **Save Enriched AI Card to Anki**.
+6. Click a word in a YouTube subtitle and choose **Save card** (Quick Add). After an AI breakdown, you can also use **Save enriched card** to upgrade that Anki card with the AI meaning, grammar note, and fresh media while keeping its review history.
+
+Open **Anki cards** in Settings to customize reading support and layout with a live interactive preview:
+
+- **Presets:** **Beginner support** (default — furigana above kanji and full-sentence romaji stay visible on the front), **Kana practice** (romaji behind a reveal toggle), or **Kanji practice** (furigana behind a reveal toggle, romaji on the answer side).
+- **Reading help & appearance:** choose always-visible, tap-to-reveal, answer-only, or hidden furigana/romaji, whole-sentence vs target-word scope, text sizes, line spacing, and light/dark card theme.
+- **More card options:** choose sentence vs target-word front layout, English translation visibility, screenshot/audio capture and audio side (`answer` or `question`), short grammar notes, video timestamp links, in-place card updates on re-save, and extra Anki tags. These card preferences are saved independently from subtitle preferences.
 
 LinguaPlay keeps a local copy when you add a card. If Anki is unavailable, the result can say **Kept locally — Anki: …**. Use **Export TSV File** to import your collection into Anki later. Exported TSV files can contain a deck header; choose the destination deck in Anki's import dialog as needed.
 

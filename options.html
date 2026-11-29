@@ -20,6 +20,7 @@
         <a class="nav-link" href="#ai-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>AI tutor</a>
         <a class="nav-link" href="#reading-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h6a3 3 0 0 1 3 3v12a3 3 0 0 0-3-3H4Zm16 0h-4a3 3 0 0 0-3 2m7-2v12h-4a3 3 0 0 0-3 2"/></svg>Reading</a>
         <a class="nav-link" href="#flashcard-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="15" height="13" rx="2"/><path d="M16 7V4a1 1 0 0 0-1-1H3v13h2m4-4h7m-7 4h4"/></svg>Flashcards</a>
+        <a class="nav-link" href="#anki-card-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h6m-6 4h10"/></svg>Anki cards</a>
         <a class="nav-link" href="#progress-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 16v-5m5 5V7m5 9v-3"/></svg>Progress</a>
         <a class="nav-link" href="#history-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Recent study</a>
         <a class="nav-link" href="#setup-guide" id="nav-setup-guide"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2m0 3h.01"/></svg>Setup guide</a>
@@ -246,9 +247,7 @@
             <p id="anki-status-text" class="help-text" role="status" aria-live="polite">Keep Anki open with AnkiConnect installed. Add-on code: 2055492159.</p>
           </div>
           <div class="field">
-            <label class="checkbox-label"><input type="checkbox" id="card-screenshot" checked> Add a screenshot of the video to Anki cards</label>
-            <label class="checkbox-label"><input type="checkbox" id="card-audio" checked> Add the sentence audio to Anki cards</label>
-            <p class="help-text">Saving a card replays the line once to record its audio, then returns to where you were. Protected video, such as Netflix, cannot be captured, so those cards are saved without media. The local collection keeps text only.</p>
+            <p class="help-text">Customize reading support, text sizes, media, and card layout in <a href="#anki-card-settings">Anki cards</a> below.</p>
             <p class="help-text">Word meanings use the <a href="https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project" target="_blank" rel="noopener noreferrer">JMdict</a> dictionary files, property of the <a href="https://www.edrdg.org/" target="_blank" rel="noopener noreferrer">Electronic Dictionary Research and Development Group</a>, used under their <a href="https://www.edrdg.org/edrdg/licence.html" target="_blank" rel="noopener noreferrer">licence</a> (CC BY-SA 4.0).</p>
           </div>
           <div class="collection">
@@ -256,6 +255,141 @@
             <div class="collection-actions">
               <button id="export-tsv-btn" class="btn-secondary" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/></svg>Export TSV File</button>
               <button id="clear-cards-btn" class="btn-text danger" type="button">Clear Cards</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-section" id="anki-card-settings" aria-labelledby="anki-cards-heading">
+        <div class="section-heading">
+          <h2 id="anki-cards-heading">Anki cards</h2>
+          <p>Customize reading support, text sizes, and layout for saved cards. Saved separately from subtitle preferences.</p>
+          <span class="service-label">Live preview · saves with Save Settings</span>
+        </div>
+        <div class="section-content">
+          <div class="anki-presets" role="group" aria-label="Pronunciation support presets">
+            <button type="button" class="anki-preset-btn" id="anki-preset-beginner" data-anki-preset="beginner" aria-pressed="true">Beginner support</button>
+            <button type="button" class="anki-preset-btn" id="anki-preset-kana" data-anki-preset="kana" aria-pressed="false">Kana practice</button>
+            <button type="button" class="anki-preset-btn" id="anki-preset-kanji" data-anki-preset="kanji" aria-pressed="false">Kanji practice</button>
+          </div>
+          <p class="help-text anki-preset-copy" id="anki-card-preset-copy">Recommended for beginners: furigana above kanji and full-sentence romaji stay visible. English is revealed with the answer.</p>
+
+          <div class="anki-card-studio">
+            <div class="anki-card-controls">
+              <h3>Reading help</h3>
+              <div class="field">
+                <label for="anki-card-furigana">Furigana above kanji</label>
+                <select id="anki-card-furigana">
+                  <option value="always">Always visible</option>
+                  <option value="tap">Tap to reveal</option>
+                  <option value="answer">Answer side only</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="anki-card-romaji">Romaji pronunciation</label>
+                <select id="anki-card-romaji">
+                  <option value="always">Always visible</option>
+                  <option value="tap">Tap to reveal</option>
+                  <option value="answer">Answer side only</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="anki-card-coverage">Pronunciation help for</label>
+                <select id="anki-card-coverage">
+                  <option value="sentence">The whole sentence</option>
+                  <option value="word">Only the target word</option>
+                </select>
+                <p class="help-text">Whole-sentence romaji also helps with kana you haven’t learned yet.</p>
+              </div>
+
+              <h3 class="anki-subhead">Appearance</h3>
+              <div class="field">
+                <label for="anki-card-jp-size">Japanese text size <output id="anki-card-jp-size-out" for="anki-card-jp-size">28 px</output></label>
+                <input id="anki-card-jp-size" type="range" min="22" max="40" step="2" value="28">
+              </div>
+              <div class="field">
+                <label for="anki-card-furi-scale">Furigana size <output id="anki-card-furi-scale-out" for="anki-card-furi-scale">58%</output></label>
+                <input id="anki-card-furi-scale" type="range" min="45" max="75" step="1" value="58">
+              </div>
+              <div class="field">
+                <label for="anki-card-romaji-size">Romaji size <output id="anki-card-romaji-size-out" for="anki-card-romaji-size">18 px</output></label>
+                <input id="anki-card-romaji-size" type="range" min="14" max="24" step="1" value="18">
+              </div>
+              <div class="field">
+                <label for="anki-card-en-size">English text size <output id="anki-card-en-size-out" for="anki-card-en-size">16 px</output></label>
+                <input id="anki-card-en-size" type="range" min="13" max="22" step="1" value="16">
+              </div>
+              <div class="field">
+                <label for="anki-card-line-height">Line spacing</label>
+                <select id="anki-card-line-height">
+                  <option value="compact">Compact (1.8×)</option>
+                  <option value="comfortable" selected>Comfortable (2.2×)</option>
+                  <option value="relaxed">Relaxed (2.6×)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="anki-card-appearance">Card appearance</label>
+                <select id="anki-card-appearance">
+                  <option value="system">Match Anki theme</option>
+                  <option value="light">Light card</option>
+                  <option value="dark">Dark card</option>
+                </select>
+              </div>
+
+              <details class="anki-card-advanced" id="anki-card-advanced">
+                <summary>More card options</summary>
+                <div class="field">
+                  <label for="anki-card-layout">Question layout</label>
+                  <select id="anki-card-layout">
+                    <option value="sentence">Sentence with highlighted word</option>
+                    <option value="word">Target word only</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="anki-card-translation">English sentence translation</label>
+                  <select id="anki-card-translation">
+                    <option value="answer">On the answer side</option>
+                    <option value="tap">Tap to reveal on answer</option>
+                    <option value="off">Off</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="checkbox-label"><input type="checkbox" id="card-screenshot" checked> Add a screenshot of the video to Anki cards</label>
+                  <label class="checkbox-label"><input type="checkbox" id="card-audio" checked> Add the sentence audio to Anki cards</label>
+                  <p class="help-text">Saving a card replays the line once to record its audio, then returns to where you were. Protected video, such as Netflix, cannot be captured, so those cards are saved without media. The local collection keeps text only.</p>
+                </div>
+                <div class="field">
+                  <label for="anki-card-audio-position">Sentence audio plays on</label>
+                  <select id="anki-card-audio-position">
+                    <option value="answer">Answer side (when flipped)</option>
+                    <option value="question">Question side (when shown)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="checkbox-label"><input type="checkbox" id="anki-card-grammar-note" checked> Include a short grammar note</label>
+                  <label class="checkbox-label"><input type="checkbox" id="anki-card-source-link" checked> Link to original video and timestamp</label>
+                  <label class="checkbox-label"><input type="checkbox" id="anki-card-update-existing" checked> Update existing Anki card on re-save (preserves review history)</label>
+                </div>
+                <div class="field">
+                  <label for="anki-card-tags">Extra Anki tags</label>
+                  <input class="technical" type="text" id="anki-card-tags" placeholder="e.g. anime jlpt-n5" autocomplete="off">
+                  <p class="help-text">Added after <code>linguaplay</code> and <code>youtube</code>. Separate tags with spaces or commas.</p>
+                </div>
+              </details>
+
+              <button class="btn-secondary anki-reset-btn" id="reset-anki-card-settings-btn" type="button">Restore recommended setup</button>
+            </div>
+
+            <div class="anki-card-preview-pane" aria-labelledby="anki-preview-heading">
+              <div class="anki-preview-toolbar">
+                <h3 id="anki-preview-heading">Card preview</h3>
+                <button class="btn-primary anki-flip-btn" type="button" id="anki-preview-flip-btn" aria-pressed="false">Show answer</button>
+              </div>
+              <div class="anki-preview-stage" id="anki-preview-card" aria-label="Example question side"></div>
+              <p class="help-text anki-preview-status" role="status" aria-live="polite" id="anki-preview-status">Meaning practice · pronunciation support enabled</p>
+              <p class="help-text">Example card using 毎朝、パンを食べる。 Sample audio, scene image, and video timestamp illustrate card placement.</p>
             </div>
           </div>
         </div>
@@ -408,7 +542,7 @@
 
         <h3>Add optional tools when you need them</h3>
         <ul>
-          <li><strong>Anki:</strong> install <a href="https://ankiweb.net/shared/info/2055492159" target="_blank" rel="noopener noreferrer">AnkiConnect</a> (add-on code <code>2055492159</code>), restart Anki, and keep it open. Create a deck whose name matches <strong>Anki Target Deck Name</strong>. Keep <code>http://127.0.0.1:8765</code> for local Anki, click <strong>Test AnkiConnect</strong>, and save.</li>
+          <li><strong>Anki:</strong> install <a href="https://ankiweb.net/shared/info/2055492159" target="_blank" rel="noopener noreferrer">AnkiConnect</a> (add-on code <code>2055492159</code>), restart Anki, and keep it open. Create a deck whose name matches <strong>Anki Target Deck Name</strong>. Keep <code>http://127.0.0.1:8765</code> for local Anki, click <strong>Test AnkiConnect</strong>, customize your layout in <strong>Anki cards</strong>, and save.</li>
           <li><strong>Japanese Parser:</strong> the companion LangPlay backend adds contextual Sudachi readings. Its default URL is <code>http://127.0.0.1:8000</code>. Follow the <a href="https://github.com/Marsel204/LangPlayeExt/blob/main/docs/local-backend.md" target="_blank" rel="noopener noreferrer">parser and local launcher setup guide</a> before enabling automatic parser startup, then use <strong>Test Parser</strong>. Without it, you can turn off parser startup and use fallback readings.</li>
           <li><strong>Reading and cards:</strong> choose Furigana, Romaji, or Hidden as your default reading mode, then save. <strong>Export TSV File</strong> downloads your locally saved cards for later import into Anki. <strong>Clear Cards</strong> removes the local collection after confirmation.</li>
         </ul>
@@ -433,8 +567,10 @@
   </footer>
   <div id="save-toast" class="toast" role="status" aria-live="polite">Settings saved successfully.</div>
   <script src="js/card-export.js"></script>
+  <script src="js/anki-card.js"></script>
   <script src="js/grammar-patterns.js"></script>
   <script src="options.js"></script>
+  <script src="js/anki-card-settings.js"></script>
   <script src="js/progress-dashboard.js"></script>
   <script src="js/router-startup.js"></script>
   <script src="js/account-settings.js"></script>

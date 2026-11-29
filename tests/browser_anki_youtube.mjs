@@ -38,7 +38,7 @@ const server = http.createServer((req, res) => {
       res.end();
       return;
     }
-    const result = payload?.action === 'version' ? 6 : payload?.action === 'addNote' ? 1700000000000 : null;
+    const result = payload?.action === 'version' ? 6 : payload?.action === 'findNotes' ? [] : payload?.action === 'addNote' ? 1700000000000 : null;
     res.writeHead(200, {...cors, 'Content-Type': 'application/json'});
     res.end(JSON.stringify({result, error: result === null ? 'unsupported action' : null}));
   });

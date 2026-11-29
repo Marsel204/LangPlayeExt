@@ -4,6 +4,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 dict_file = root / 'data/kanji-dict.js'
 rules_file = root / 'lib/deinflect-rules.json'
+anki_card_file = root / 'js/anki-card.js'
 out_file = root / 'content.js'
 
 with open(dict_file, 'r', encoding='utf-8') as f:
@@ -11,6 +12,9 @@ with open(dict_file, 'r', encoding='utf-8') as f:
 
 with open(rules_file, 'r', encoding='utf-8') as f:
     deinflect_rules_json = f.read()
+
+with open(anki_card_file, 'r', encoding='utf-8') as f:
+    anki_card_code = f.read()
 
 m_spec = re.search(r'export const SPECIAL_WORDS = ({.*?});', dict_content, re.DOTALL)
 m_db = re.search(r'export const KANJI_DB = ({.*?});', dict_content, re.DOTALL)
@@ -34,6 +38,8 @@ content_code = r"""/**
   function escapeHtmlAttr(value) {
     return escapeHtmlText(value).replace(/'/g, '&#39;');
   }
+
+""" + anki_card_code + r"""
 
   // ── 1. Comprehensive Kanji & Vocabulary Reading Database (3,800+ Kanji) ──
   const SPECIAL_WORDS = """ + special_words_code + r""";
@@ -636,6 +642,7 @@ content_code = r"""/**
   let drawerContextSentence = '';
   let drawerContextNeighbors = {previous: '', next: ''};
   let drawerActiveWord = '';
+  let drawerActiveWordStart = null;
   let activeGrammarHighlight = null;
   let drawerGrammarMatches = [];
   let askSenseiQuestion = null;
@@ -656,9 +663,11 @@ content_code = r"""/**
   // Card media: a screenshot of the paused frame and the sentence audio.
   let cardScreenshotEnabled = true;
   let cardAudioEnabled = true;
+  let ankiCardSettings = LinguaPlayAnkiCard.normalizeAnkiCardSettings();
   let recordingCardAudio = false;
   let cardRecording = null;
   let drawerContextCue = null;
+  let drawerContextSource = {source_url: '', video_title: '', timestamp_label: ''};
   let drawerActiveReading = {furigana: '', romaji: ''};
   let activeLiveSentence = '';
   let staleLiveSentence = null;
@@ -698,17 +707,15 @@ content_code = r"""/**
   }
 
   function cardAnkiFields(card, meaningHtml) {
-    const word = escapeHtmlText(card.word);
-    const sentence = escapeHtmlText(card.sentence);
-    const boldSentence = card.word && card.sentence.includes(card.word)
-      ? card.sentence.split(card.word).map(escapeHtmlText).join('<b>' + word + '</b>') : sentence;
-    let back = '<div><strong>Meaning:</strong> ' + meaningHtml + '</div>';
-    if (sentence) back += '<br><div><strong>Sentence:</strong> ' + boldSentence + '</div>';
-    if (card.sentence_en) back += '<div style="color:#94a3b8; font-size:0.9em;">' + escapeHtmlText(card.sentence_en) + '</div>';
-    return {
-      Front: word + ' <span style="font-size:0.8em;color:#94a3b8;">' + escapeHtmlText(card.romaji || card.reading) + '</span>',
-      Back: back
-    };
+    return LinguaPlayAnkiCard.buildAnkiCardFields(card, meaningHtml, ankiCardSettings, {
+      tokenize,
+      getWordReading,
+      targetStart: drawerActiveWordStart,
+      generateSentenceRomaji: (sent, target) => {
+        if (!window.wanakana?.toRomaji && !japaneseParser?.cached(sent)) return '';
+        return generateSentenceRomaji(sent, target);
+      }
+    });
   }
 
   function addCardToAnki(fields, media = []) {
@@ -720,8 +727,10 @@ content_code = r"""/**
       sendOwnedMessage('SAVE_CARD', {card}),
       addCardToAnki(fields, media)
     ]);
-    const ankiStatus = anki.duplicate ? 'Already in Anki' : 'Added to Anki';
-    if (local.success && anki.success) return '✓ ' + ankiStatus + ' · stored locally';
+    const ankiStatus = anki.updated
+      ? (anki.partial ? `Updated in Anki (tags failed: ${anki.warning || 'unknown error'})` : 'Updated in Anki')
+      : anki.duplicate ? 'Already in Anki' : 'Added to Anki';
+    if (local.success && anki.success) return (anki.partial ? '⚠ ' : '✓ ') + ankiStatus + ' · stored locally';
     if (local.success) return '⚠ Kept locally — Anki: ' + anki.error;
     if (anki.success) return '⚠ ' + ankiStatus + ' — local copy failed: ' + local.error;
     return '✗ Not added: local: ' + local.error + '; Anki: ' + anki.error;
@@ -836,9 +845,10 @@ content_code = r"""/**
   let renderedSentence = '';
   let subtitleRenderVersion = 0;
 
-  chrome.storage.local.get(['linguaplay_reading_mode', 'linguaplay_panel_collapsed', 'linguaplay_app_enabled', 'linguaplay_sentence_meaning', 'linguaplay_caption_opacity', 'linguaplay_caption_size', 'linguaplay_caption_position', 'linguaplay_auto_pause', 'linguaplay_word_status', 'linguaplay_cards', 'linguaplay_word_highlight', 'linguaplay_card_screenshot', 'linguaplay_card_audio'], (res) => {
+  chrome.storage.local.get(['linguaplay_reading_mode', 'linguaplay_panel_collapsed', 'linguaplay_app_enabled', 'linguaplay_sentence_meaning', 'linguaplay_caption_opacity', 'linguaplay_caption_size', 'linguaplay_caption_position', 'linguaplay_auto_pause', 'linguaplay_word_status', 'linguaplay_cards', 'linguaplay_word_highlight', 'linguaplay_card_screenshot', 'linguaplay_card_audio', 'linguaplay_anki_card_settings'], (res) => {
     cardScreenshotEnabled = res.linguaplay_card_screenshot !== false;
     cardAudioEnabled = res.linguaplay_card_audio !== false;
+    ankiCardSettings = LinguaPlayAnkiCard.normalizeAnkiCardSettings(res.linguaplay_anki_card_settings);
     autoPauseLines = res.linguaplay_auto_pause === true;
     updateLineDrillControls();
     applyWordStatusStorage(res);
@@ -863,6 +873,7 @@ content_code = r"""/**
     if (area !== 'local') return;
     if (changes.linguaplay_card_screenshot) cardScreenshotEnabled = changes.linguaplay_card_screenshot.newValue !== false;
     if (changes.linguaplay_card_audio) cardAudioEnabled = changes.linguaplay_card_audio.newValue !== false;
+    if (changes.linguaplay_anki_card_settings) ankiCardSettings = LinguaPlayAnkiCard.normalizeAnkiCardSettings(changes.linguaplay_anki_card_settings.newValue);
     if (changes.linguaplay_word_status || changes.linguaplay_cards || changes.linguaplay_word_highlight) {
       applyWordStatusStorage(Object.fromEntries(Object.entries(changes).map(([key, change]) => [key, change.newValue])), Object.keys(changes));
     }
@@ -2986,9 +2997,40 @@ Respond in JSON only:
       previous: subtitleTimeline[cueIndex - 1]?.text || '',
       next: subtitleTimeline[cueIndex + 1]?.text || ''
     } : {previous: '', next: ''};
+    {
+      const cueStart = drawerContextCue
+        ? Math.max(0, drawerContextCue.start + timingOffset)
+        : (Number.isFinite(activeVideoEl?.currentTime) ? Math.max(0, activeVideoEl.currentTime) : null);
+      const rawTitle = isYouTubePage()
+        ? (getYouTubeVideoMetadata()?.title || '')
+        : (document.title || '').replace(/\s*[-|]\s*(Netflix|Prime Video|Disney\+|Hulu|Crunchyroll|Vimeo).*$/i, '').trim();
+      let sourceUrl = '';
+      try {
+        const parsedUrl = new URL(window.location.href);
+        if (['http:', 'https:'].includes(parsedUrl.protocol)) {
+          const ytId = isYouTubePage()
+            ? (currentVideoId || (parsedUrl.pathname === '/watch' ? parsedUrl.searchParams.get('v') : ''))
+            : '';
+          if (ytId) {
+            const ytUrl = new URL('https://www.youtube.com/watch');
+            ytUrl.searchParams.set('v', ytId);
+            if (cueStart !== null && Math.floor(cueStart) > 0) ytUrl.searchParams.set('t', `${Math.floor(cueStart)}s`);
+            sourceUrl = ytUrl.href;
+          } else {
+            sourceUrl = parsedUrl.origin + parsedUrl.pathname + parsedUrl.search;
+          }
+        }
+      } catch {}
+      drawerContextSource = {
+        source_url: sourceUrl,
+        video_title: (rawTitle || subtitleSourceName || '').slice(0, 200),
+        timestamp_label: cueStart !== null ? LinguaPlayAnkiCard.formatDurationLabel(cueStart) : ''
+      };
+    }
     const contextVersion = drawerContextVersion;
     const leadingWhitespace = (sentenceContext || '').length - (sentenceContext || '').trimStart().length;
     const selectedStart = Number.isInteger(token.start) ? token.start - leadingWhitespace : null;
+    drawerActiveWordStart = Number.isInteger(selectedStart) && selectedStart >= 0 ? selectedStart : null;
     let definitionBase = null;
     function updateDefinition(selected) {
       const base = selected.baseForm || selected.surface;
@@ -3014,6 +3056,7 @@ Respond in JSON only:
           if (morpheme) selected = japaneseParser.readingToken(morpheme);
         }
         if (selected) {
+          if (drawerActiveWordStart === null && Number.isInteger(selected.start) && selected.start >= 0) drawerActiveWordStart = selected.start;
           drawerActiveReading = {furigana: selected.furigana, romaji: selected.romaji};
           romajiEl.textContent = `${selected.furigana} (${selected.romaji})`;
           posEl.textContent = selected.baseForm !== token.surface ? `(Base: ${selected.baseForm})` : '';
@@ -4607,7 +4650,8 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
 
     document.getElementById('lp-quick-anki-btn').addEventListener('click', async () => {
       const word = document.getElementById('lp-active-word').textContent;
-      const def = document.getElementById('lp-active-def').innerHTML;
+      const defEl = document.getElementById('lp-active-def');
+      const def = defEl.textContent || defEl.innerHTML || '';
       const sentence = drawerContextSentence || document.getElementById('lp-sentence-jp')?.textContent || activeLiveSentence || '';
       const sentEn = document.getElementById('lp-sentence-en')?.textContent || '';
       const cleanSentEn = (sentEn && !sentEn.includes('Translating') && !sentEn.includes('unavailable')) ? sentEn : '';
@@ -4615,14 +4659,23 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       const contextVersion = drawerContextVersion;
       if (btn.disabled) return;
       btn.disabled = true;
-      const card = {word, reading: drawerActiveReading.furigana, romaji: drawerActiveReading.romaji,
-        meaning: def, sentence, sentence_en: cleanSentEn, date: new Date().toISOString()};
+      const detector = getGrammarDetector();
+      const grammarMatches = sentence && detector ? detector.detectGrammarPatterns(sentence) : [];
+      const grammarNote = grammarMatches.slice(0, 2).map(m => `${m.level} ${m.pattern}: ${m.meaning}`).join(' · ').slice(0, 400);
+      const card = {
+        word, reading: drawerActiveReading.furigana, romaji: drawerActiveReading.romaji,
+        meaning: def, sentence, sentence_en: cleanSentEn, date: new Date().toISOString(),
+        ...(grammarNote ? {grammar_note: grammarNote} : {}),
+        ...(drawerContextSource.source_url ? {source_url: drawerContextSource.source_url} : {}),
+        ...(drawerContextSource.video_title ? {video_title: drawerContextSource.video_title} : {}),
+        ...(drawerContextSource.timestamp_label ? {timestamp_label: drawerContextSource.timestamp_label} : {})
+      };
       const media = await cardMedia(btn);
       btn.disabled = false;
       // Navigation or another selection during recording cancels this save.
       if (contextVersion !== drawerContextVersion) { btn.textContent = 'Save card'; return; }
       btn.textContent = '⏳ Adding…';
-      const label = await saveCard(card, cardAnkiFields(card, def), media);
+      const label = await saveCard(card, cardAnkiFields(card, escapeHtmlText(def)), media);
       if (contextVersion !== drawerContextVersion) return;
       btn.textContent = label;
       setTimeout(() => {
@@ -4984,10 +5037,19 @@ Respond with ONLY valid JSON:
       const reading = [drawerActiveReading.furigana, target.reading, ai.reading].map(value => text(value).trim()).find(isKana) || word;
       const romaji = [drawerActiveReading.romaji, target.romaji, ai.romaji, word].map(value => text(value).trim()).find(isRomaji) || '';
       const translation = typeof ai.sentence_translation === 'string' ? ai.sentence_translation : text(ai.sentence_translation?.en);
+      const grammarParts = [
+        text(ai.meaning_note).trim(),
+        text(ai.main_takeaway).trim()
+      ].filter(Boolean);
+      const grammarNote = (grammarParts.length ? grammarParts.join(' — ') : role).slice(0, 800);
       const card = {
         word, reading, romaji,
         meaning: meaning + (role ? ' [Role: ' + role + ']' : ''), sentence,
-        sentence_en: translation, date: new Date().toISOString()
+        sentence_en: translation, date: new Date().toISOString(),
+        ...(grammarNote ? {grammar_note: grammarNote} : {}),
+        ...(drawerContextSource.source_url ? {source_url: drawerContextSource.source_url} : {}),
+        ...(drawerContextSource.video_title ? {video_title: drawerContextSource.video_title} : {}),
+        ...(drawerContextSource.timestamp_label ? {timestamp_label: drawerContextSource.timestamp_label} : {})
       };
       const btn = document.getElementById('lp-ai-anki-btn');
       const contextVersion = drawerContextVersion;
@@ -5191,7 +5253,7 @@ Respond with ONLY valid JSON:
     subtitleRenderVersion++; drawerContextVersion++;
     installSubtitleTimeline([], {source: 'reset'});
     timelineIndex = null; renderedSentence = ''; activeLiveSentence = '';
-    drawerContextSentence = ''; drawerActiveWord = ''; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
+    drawerContextSentence = ''; drawerActiveWord = ''; drawerActiveWordStart = null; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
     updateWordStatusControls();
     drawerContextNeighbors = {previous: '', next: ''}; drawerContextCue = null;
     lastAiData = null; activeAnalysis = null;
