@@ -52,9 +52,9 @@ In **言 → Subtitles → Watching**, choose a mode for the current video:
 
 Your manual choice is saved per video and restored on reload. It does not carry into another episode or song. Choosing **More → Find lyrics** also selects Song mode for that video. Mode changes clear the previous source and reject its pending results; your reading, size, position and opacity preferences stay available.
 
-### Track the words you know
+### Flag words to study
 
-Japanese subtitles underline vocabulary by status: a dotted amber line marks **new** words and a solid blue line marks words you are **learning**. Known words and particles stay plain. In Study, choose **New**, **Learning** or **Known** under the selected word; the choice applies to its dictionary form everywhere. Words you save as cards count as learning until you choose otherwise. Turn the underlines off with **⋯ → Highlight word status**.
+Subtitles stay plain by default. When you run into a word you want to learn, click it to open Study and click **Learning** (or save a card for it) — it gets a solid blue underline everywhere its dictionary form appears. Click **Learning** again to unflag it, or click **Known** once you've learned it to clear the underline. Turn the underlines off anytime with **⋯ → Highlight learning words**.
 
 Open **Settings → Progress** to review your **Known**, **Learning**, and **New** word counts, search or filter tracked vocabulary, update or remove statuses, and export or import a JSON backup. The same section tracks **JLPT N5–N1** grammar patterns spotted automatically whenever you study a subtitle line, with per-level progress and example sentences.
 

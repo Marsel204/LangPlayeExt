@@ -5,6 +5,7 @@
   const CARDS_KEY = 'linguaplay_cards';
   const GRAMMAR_SEEN_KEY = 'linguaplay_grammar_seen';
   const VALID_STATUSES = ['new', 'learning', 'known'];
+  const STORED_STATUSES = ['none', 'new', 'learning', 'known'];
   const JLPT_LEVELS = ['N5', 'N4', 'N3', 'N2', 'N1'];
   const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
   // 50,000 64-char multibyte Japanese words + 500 grammar entries fits comfortably under 20 MiB.
@@ -41,7 +42,7 @@
     if (!isPlainObject(value)) return true;
     for (const key of Object.getOwnPropertyNames(value)) {
       const clean = cleanWord(key);
-      if (!clean || clean !== key || !VALID_STATUSES.includes(value[key])) return true;
+      if (!clean || clean !== key || !STORED_STATUSES.includes(value[key])) return true;
     }
     return false;
   }
@@ -68,8 +69,12 @@
       const pairs = Object.entries(wordStatus).reverse();
       for (const [rawWord, status] of pairs) {
         const word = cleanWord(rawWord);
-        if (!word || !VALID_STATUSES.includes(status) || seen.has(word)) continue;
+        if (!word || !STORED_STATUSES.includes(status) || seen.has(word)) continue;
         seen.add(word);
+        if (status === 'none') {
+          counts.explicitCount++;
+          continue;
+        }
         entries.push({ word, status, source: 'explicit', canSetStatus: true });
         counts[status]++;
         counts.explicitCount++;
@@ -138,7 +143,7 @@
     if (isPlainObject(wordStatus)) {
       for (const [rawWord, status] of Object.entries(wordStatus)) {
         const word = cleanWord(rawWord);
-        if (word && VALID_STATUSES.includes(status)) cleanWords[word] = status;
+        if (word && STORED_STATUSES.includes(status)) cleanWords[word] = status;
       }
     }
     const cleanGrammar = {};
