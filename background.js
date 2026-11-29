@@ -114,13 +114,13 @@ function validatedCard(value) {
   }
   return card;
 }
-// Word statuses (new / learning / known) keyed by dictionary form, plus
+// Word statuses (none / new / learning / known) keyed by dictionary form, plus
 // encountered JLPT grammar pattern history. Writes are serialized with the
 // other owned storage so tabs cannot overwrite each other.
 const wordStatusKey = 'linguaplay_word_status';
 const wordStatusOrderKey = 'linguaplay_word_status_order';
 const grammarSeenKey = 'linguaplay_grammar_seen';
-const wordStatuses = ['new', 'learning', 'known'];
+const wordStatuses = ['none', 'new', 'learning', 'known'];
 const maxWordStatuses = 50000;
 const maxGrammarSeen = 500;
 const forbiddenObjectKeys = new Set(['__proto__', 'constructor', 'prototype']);
@@ -253,16 +253,21 @@ async function persistWordStatusSnapshot(ordered) {
   }
   return map;
 }
-async function setOwnedWordStatus(word, status) {
+async function setOwnedWordStatus(word, status, {keepNone = false} = {}) {
   const cleanWord = normalizeTrackedWord(word);
   if (!cleanWord || !wordStatuses.includes(status)) throw new Error('Invalid word status');
-  const result = await localStorageCall('get', [wordStatusKey, wordStatusOrderKey]);
+  const keys = status === 'none' && !keepNone ? [wordStatusKey, wordStatusOrderKey, 'linguaplay_cards'] : [wordStatusKey, wordStatusOrderKey];
+  const result = await localStorageCall('get', keys);
   const ordered = rebuildOrderedWordStatusMap(validateStoredWordStatus(result[wordStatusKey]), result[wordStatusOrderKey]);
   ordered.delete(cleanWord);
-  ordered.set(cleanWord, status);
+  const hasCard = status === 'none' && (keepNone || (Array.isArray(result.linguaplay_cards) && result.linguaplay_cards.some(card => typeof card?.word === 'string' && card.word.trim() === cleanWord)));
+  const shouldStore = status !== 'none' || hasCard;
+  if (shouldStore) {
+    ordered.set(cleanWord, status);
+  }
   // Keep the newest 50,000 choices in insertion order (including numeric keys).
   await persistWordStatusSnapshot(ordered);
-  return {success: true, word: cleanWord, status};
+  return {success: true, word: cleanWord, status, stored: shouldStore};
 }
 async function removeOwnedWordStatus(word) {
   const cleanWord = normalizeTrackedWord(word);
@@ -973,7 +978,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (['SAVE_CARD','CLEAR_CARDS','CACHE_LYRICS','REMOVE_LYRICS_CACHE','SET_WORD_STATUS'].includes(request.action)) {
     if (sender.id !== chrome.runtime.id) { sendResponse({success:false, error:'Untrusted storage request'}); return false; }
     enqueueStorage(async () => {
-      if (request.action === 'SET_WORD_STATUS') return setOwnedWordStatus(request.word, request.status);
+      if (request.action === 'SET_WORD_STATUS') return setOwnedWordStatus(request.word, request.status, {keepNone: request.keepNone === true});
       if (request.action === 'SAVE_CARD') return saveOwnedCard(validatedCard(request.card));
       if (request.action === 'CLEAR_CARDS') { await localStorageCall('set', {linguaplay_cards: []}); return {success:true, count:0}; }
       if (request.action === 'CACHE_LYRICS') return cacheOwnedLyrics(request.vid, request.payload);

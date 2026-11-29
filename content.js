@@ -2224,15 +2224,13 @@ Respond in JSON only:
   function statusOfWord(base, surface = base) {
     for (const key of [base, surface]) {
       if (key && pendingWordStatus.has(key)) return pendingWordStatus.get(key).status;
-      if (key && Object.prototype.hasOwnProperty.call(wordStatus, key) && ['new', 'learning', 'known'].includes(wordStatus[key])) return wordStatus[key];
+      if (key && Object.prototype.hasOwnProperty.call(wordStatus, key)) {
+        const saved = wordStatus[key];
+        if (saved === 'learning' || saved === 'known') return saved;
+        if (saved === 'none' || saved === 'new') return 'none';
+      }
     }
-    return cardWords.has(base) || cardWords.has(surface) ? 'learning' : 'new';
-  }
-  // Particles, auxiliaries and symbols are not vocabulary to track.
-  function isFunctionToken(token) {
-    if (typeof token.pos === 'string') return /^(助詞|助動詞|記号|補助記号|空白)/.test(token.pos);
-    const local = JDICT[token.surface];
-    return (typeof local === 'string' && local.startsWith('(')) || /^[ぁ-ゖ]$/.test(token.surface);
+    return cardWords.has(base) || cardWords.has(surface) ? 'learning' : 'none';
   }
   function updateWordStatusControls() {
     const highlight = document.getElementById('linguaplay-highlight-btn');
@@ -2241,7 +2239,7 @@ Respond in JSON only:
     if (!group) return;
     group.hidden = !drawerStatusWord;
     const current = drawerStatusWord ? statusOfWord(drawerStatusWord, drawerActiveWord) : '';
-    for (const status of ['new', 'learning', 'known']) {
+    for (const status of ['learning', 'known']) {
       const button = document.getElementById('lp-status-' + status);
       const pressed = String(status === current);
       if (button && button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
@@ -2255,8 +2253,18 @@ Respond in JSON only:
     pendingWordStatus.set(word, {status, seq});
     const refresh = () => { updateWordStatusControls(); if (renderedSentence) renderSentenceTokens(renderedSentence); };
     refresh();
-    return sendOwnedMessage('SET_WORD_STATUS', {word, status}).then(result => {
-      if (result.success) wordStatus = {...wordStatus, [word]: status};
+    const payload = {word, status};
+    if (status === 'none' && (cardWords.has(word) || (word === drawerStatusWord && cardWords.has(drawerActiveWord)))) payload.keepNone = true;
+    return sendOwnedMessage('SET_WORD_STATUS', payload).then(result => {
+      if (result.success) {
+        if (status === 'none' && result.stored === false) {
+          const next = {...wordStatus};
+          delete next[word];
+          wordStatus = next;
+        } else {
+          wordStatus = {...wordStatus, [word]: status};
+        }
+      }
       else console.warn('[LinguaPlay] Word status:', result.error);
       // A newer choice for this word stays pending; otherwise show the confirmed state.
       if (pendingWordStatus.get(word)?.seq === seq) pendingWordStatus.delete(word);
@@ -2312,10 +2320,12 @@ Respond in JSON only:
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'linguaplay-yt-token';
-      if (wordHighlightEnabled && !isFunctionToken(tk)) {
+      if (wordHighlightEnabled) {
         const status = statusOfWord(tk.baseForm || tk.surface, tk.surface);
-        button.classList.add('lp-word-' + status);
-        button.dataset.status = status;
+        if (status !== 'none') {
+          button.classList.add('lp-word-' + status);
+          button.dataset.status = status;
+        }
       }
       button.dataset.word = tk.surface;
       button.dataset.romaji = tk.romaji;
@@ -3237,7 +3247,7 @@ Respond in JSON only:
             <button type="button" id="linguaplay-repeat-btn" title="Replay the current line (R)">Repeat current line <kbd>R</kbd></button>
             <button type="button" id="linguaplay-loop-btn" aria-pressed="false" title="Replay the current line until turned off (Q)">Loop current line <kbd>Q</kbd></button>
             <button type="button" id="linguaplay-autopause-btn" aria-pressed="false" title="Pause when each line ends (A)">Pause after each line <kbd>A</kbd></button>
-            <button type="button" id="linguaplay-highlight-btn" aria-pressed="true" title="Underline new and learning words">Highlight word status</button>
+            <button type="button" id="linguaplay-highlight-btn" aria-pressed="true" title="Underline learning words">Highlight learning words</button>
             <button type="button" id="linguaplay-upload-sub-btn">Import subtitles…</button>
             <button type="button" id="linguaplay-fetch-lyrics-btn">Find lyrics…</button>
             <button type="button" id="linguaplay-open-settings-btn">Extension settings</button>
@@ -3294,7 +3304,6 @@ Respond in JSON only:
       <p id="lp-active-romaji"></p>
       <h2 id="lp-active-word" lang="ja"></h2>
       <div id="lp-word-status" role="group" aria-label="Word status" hidden>
-        <button type="button" id="lp-status-new" data-status="new" aria-pressed="false">New</button>
         <button type="button" id="lp-status-learning" data-status="learning" aria-pressed="false">Learning</button>
         <button type="button" id="lp-status-known" data-status="known" aria-pressed="false">Known</button>
       </div>
@@ -3884,8 +3893,11 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       const playing = activeVideoEl.play(); playing?.catch(() => {});
     });
     document.getElementById('lp-translation-retry').addEventListener('click', () => translateStudySentence(drawerContextSentence, drawerContextVersion));
-    for (const status of ['new', 'learning', 'known']) {
-      document.getElementById('lp-status-' + status).addEventListener('click', () => setWordStatus(drawerStatusWord, status));
+    for (const status of ['learning', 'known']) {
+      document.getElementById('lp-status-' + status).addEventListener('click', () => {
+        const current = statusOfWord(drawerStatusWord, drawerActiveWord);
+        setWordStatus(drawerStatusWord, current === status ? 'none' : status);
+      });
     }
     ['click', 'keydown', 'keyup', 'pointerdown', 'pointerup', 'mousedown', 'mouseup'].forEach(name => drawer.addEventListener(name, event => event.stopPropagation()));
     // Keep native panel scrolling without invoking the player's recommendation gestures.

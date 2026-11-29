@@ -673,3 +673,24 @@ test('delayed word status reply does not steal keyboard focus if user moved focu
   await flush();
   assert.equal(d.document.activeElement, searchEl, 'Delayed reply must not pull focus away from search input');
 });
+
+test('explicit "none" overrides suppress card-derived Learning without marking storage corrupt', async () => {
+  const wordStatus = { '食べる': 'none', '綺麗': 'learning' };
+  const cards = [{ word: '食べる' }, { word: '世界' }];
+  const { entries, counts } = buildVocabularyEntries(wordStatus, cards);
+  assert.deepEqual(entries.map(e => [e.word, e.status, e.source]), [
+    ['綺麗', 'learning', 'explicit'],
+    ['世界', 'learning', 'card']
+  ]);
+  assert.equal(counts.learning, 2);
+  assert.equal(counts.total, 2);
+  assert.equal(counts.explicitCount, 2);
+  const backup = buildProgressBackup(wordStatus, {});
+  assert.deepEqual(backup.wordStatus, wordStatus);
+
+  const fx = createDashboardFixture({ linguaplay_word_status: wordStatus, linguaplay_cards: cards });
+  await mountProgressDashboard(fx.env);
+  await flush();
+  assert.doesNotMatch(fx.elements.get('progress-status-text').textContent, /invalid|corrupt/i);
+  assert.equal(fx.elements.get('progress-learning-count').textContent, '2');
+});
