@@ -438,7 +438,9 @@ async function saveOwnedCard(card) {
   if (result.linguaplay_cards !== undefined && !Array.isArray(result.linguaplay_cards)) throw new Error('Stored card collection is invalid; it was left unchanged');
   const existing = result.linguaplay_cards || [];
   const cards = [...existing];
-  const matchIdx = cards.findLastIndex(item => item && item.word === card.word && (item.sentence || '') === (card.sentence || ''));
+  const wordKey = String(card.word || '').trim();
+  const sentKey = String(card.sentence || '').trim();
+  const matchIdx = cards.findLastIndex(item => item && String(item.word || '').trim() === wordKey && String(item.sentence || '').trim() === sentKey);
   if (matchIdx >= 0) {
     const prev = cards[matchIdx];
     cards[matchIdx] = {
@@ -1012,55 +1014,202 @@ function getAnkiCardWorkerOptions(raw) {
   };
 }
 
+function decodeHtmlEntityText(value) {
+  return String(value || '').replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, (match, code) => {
+    const lower = code.toLowerCase();
+    if (lower === 'amp') return '&';
+    if (lower === 'lt') return '<';
+    if (lower === 'gt') return '>';
+    if (lower === 'quot') return '"';
+    if (lower === 'apos' || lower === '#39') return "'";
+    if (lower.startsWith('#x')) {
+      const cp = Number.parseInt(lower.slice(2), 16);
+      return Number.isInteger(cp) ? String.fromCodePoint(cp) : match;
+    }
+    if (lower.startsWith('#')) {
+      const cp = Number.parseInt(lower.slice(1), 10);
+      return Number.isInteger(cp) ? String.fromCodePoint(cp) : match;
+    }
+    return match;
+  });
+}
+
 function stripAnkiSoundTags(html) {
   return String(html || '').replace(/(?:<br\s*\/?>)*\[sound:[^\]]+\]/gi, '').trim();
 }
 
 function extractAnkiFrontSearchText(html) {
-  return stripAnkiSoundTags(html)
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<rt[\s\S]*?<\/rt>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
+  return decodeHtmlEntityText(
+    stripAnkiSoundTags(html)
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<rt[\s\S]*?<\/rt>/gi, '')
+      .replace(/\blpcard:[0-9a-f]{16}\b/gi, ' ')
+      .replace(/<\/?(?:br|div|p|li|tr|details|summary|blockquote|hr)\b[^>]*>/gi, ' ')
+      .replace(/<[^>]+>/g, '')
+  )
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function extractAnkiCardIdentity(frontHtml, backHtml = '') {
+  const front = String(frontHtml || '');
+  const back = String(backHtml || '');
+  const combined = front + '\n' + back;
+  const attrKey = combined.match(/data-lp-card-key="([0-9a-f]{16})"/i)?.[1];
+  const textKey = front.match(/\blpcard:([0-9a-f]{16})\b/i)?.[1];
+  const cardKey = (attrKey || textKey || '').toLowerCase();
+  const wordAttr = combined.match(/data-lp-word="([^"]*)"/i)?.[1];
+  const sentAttr = combined.match(/data-lp-sentence="([^"]*)"/i)?.[1];
+  return {
+    cardKey,
+    word: wordAttr !== undefined ? decodeHtmlEntityText(wordAttr).trim() : '',
+    sentence: sentAttr !== undefined ? decodeHtmlEntityText(sentAttr).trim() : '',
+    plainFront: extractAnkiFrontSearchText(front)
+  };
 }
 
 function escapeAnkiSearchTerm(value) {
   return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-async function findDuplicateAnkiNoteId(anki, deckName, front) {
-  const plain = extractAnkiFrontSearchText(front);
-  const jpMatch = plain.match(/[\u3040-\u30ff\u4e00-\u9faf\u3400-\u4dbf]{1,24}/);
-  const token = jpMatch ? jpMatch[0] : plain.split(/\s+/).find(part => part.length >= 2) || '';
-  const query = `deck:"${escapeAnkiSearchTerm(deckName)}"` + (token ? ` "${escapeAnkiSearchTerm(token)}"` : '');
-  let found;
-  try { found = await anki('findNotes', {query}); } catch { return null; }
-  const ids = Array.isArray(found?.result) ? found.result.filter(id => Number.isInteger(id)).slice(0, 20) : [];
-  if (!ids.length) return null;
-  let infoRes;
-  try { infoRes = await anki('notesInfo', {notes: ids}); } catch { return null; }
-  const infos = Array.isArray(infoRes?.result) ? infoRes.result : [];
-  const targetCleanFront = stripAnkiSoundTags(front);
-  const exact = infos.find(info => Number.isInteger(info?.noteId) && info.fields?.Front?.value === front);
-  if (exact) return exact.noteId;
-  const withoutAudio = infos.find(info => Number.isInteger(info?.noteId) && stripAnkiSoundTags(info.fields?.Front?.value) === targetCleanFront);
-  if (withoutAudio) return withoutAudio.noteId;
-  const plainMatch = plain ? infos.find(info => Number.isInteger(info?.noteId) && extractAnkiFrontSearchText(info.fields?.Front?.value) === plain) : null;
-  return plainMatch ? plainMatch.noteId : null;
+function isVerifiedLinguaPlayNote(info) {
+  return Number.isInteger(info?.noteId) &&
+    info?.modelName === 'Basic' &&
+    Array.isArray(info?.tags) &&
+    info.tags.some(tag => /^linguaplay$/i.test(String(tag || '').trim())) &&
+    typeof info?.fields?.Front?.value === 'string' &&
+    typeof info?.fields?.Back?.value === 'string';
 }
 
-async function tryUpdateExistingAnkiNote(anki, deckName, front, back, tags, onBeforeWrite) {
-  const existingId = await findDuplicateAnkiNoteId(anki, deckName, front);
-  if (existingId === null) return false;
+function noteMatchesTargetCard(info, front, targetIdentity, { allowLegacy = true } = {}) {
+  if (!isVerifiedLinguaPlayNote(info)) return false;
+  const noteFront = info.fields.Front.value;
+  const noteBack = info.fields.Back.value;
+  const cand = extractAnkiCardIdentity(noteFront, noteBack);
+  if (targetIdentity.cardKey) {
+    if (cand.cardKey) {
+      if (cand.cardKey !== targetIdentity.cardKey) return false;
+      if (targetIdentity.word && cand.word && cand.word !== targetIdentity.word) return false;
+      if (targetIdentity.sentence && cand.sentence && cand.sentence !== targetIdentity.sentence) return false;
+      return true;
+    }
+    if (!allowLegacy || !targetIdentity.word) return false;
+    const word = targetIdentity.word;
+    const frontMatchesWord = cand.plainFront === word || cand.plainFront.startsWith(word + ' ');
+    if (!frontMatchesWord) return false;
+    const candBackPlain = extractAnkiFrontSearchText(noteBack);
+    if (targetIdentity.sentence) {
+      return candBackPlain.includes(targetIdentity.sentence) || cand.plainFront.includes(targetIdentity.sentence);
+    }
+    return !candBackPlain.includes('Sentence:');
+  }
+  if (noteFront === front) return true;
+  if (stripAnkiSoundTags(noteFront) === stripAnkiSoundTags(front)) return true;
+  return Boolean(targetIdentity.plainFront && cand.plainFront === targetIdentity.plainFront);
+}
+
+async function resolveCandidateDeckCards(anki, candidate) {
+  const inlineCards = Array.isArray(candidate.cards) ? candidate.cards.filter(Number.isInteger) : [];
+  if (inlineCards.length) return inlineCards;
+  const found = await anki('findCards', {query: `nid:${candidate.noteId}`});
+  if (found?.error) throw new Error('Anki card lookup failed: ' + found.error);
+  return Array.isArray(found?.result) ? found.result.filter(Number.isInteger) : [];
+}
+
+async function filterCandidatesInExactDeck(anki, deckName, candidates) {
+  if (!candidates.length) return [];
+  const cardIdsByNote = new Map();
+  const allCardIds = [];
+  const seenCardIds = new Set();
+  for (const cand of candidates) {
+    const cardIds = await resolveCandidateDeckCards(anki, cand);
+    cardIdsByNote.set(cand.noteId, cardIds);
+    for (const id of cardIds) {
+      if (!seenCardIds.has(id)) {
+        seenCardIds.add(id);
+        allCardIds.push(id);
+      }
+    }
+  }
+  if (!allCardIds.length) return [];
+  const cardsRes = await anki('cardsInfo', {cards: allCardIds});
+  if (cardsRes?.error || !Array.isArray(cardsRes?.result)) {
+    throw new Error('Anki could not verify the target deck for existing notes' + (cardsRes?.error ? ': ' + cardsRes.error : ''));
+  }
+  const deckByCardId = new Map();
+  for (const item of cardsRes.result) {
+    if (Number.isInteger(item?.cardId) && typeof item?.deckName === 'string') {
+      deckByCardId.set(item.cardId, item.deckName);
+    }
+  }
+  return candidates.filter(cand => {
+    const cardIds = cardIdsByNote.get(cand.noteId) || [];
+    return cardIds.length > 0 && cardIds.every(id => deckByCardId.get(id) === deckName);
+  });
+}
+
+async function queryMatchingNotes(anki, deckName, query, front, targetIdentity, { allowLegacy = true } = {}) {
+  const found = await anki('findNotes', {query});
+  if (found?.error) {
+    // Single-response test stubs return addNote errors for every action; defer to addNote so those surface cleanly.
+    if (/duplicate|deck.*not found|unsupported/i.test(String(found.error))) return null;
+    throw new Error(String(found.error));
+  }
+  const ids = Array.isArray(found?.result) ? found.result.filter(Number.isInteger).slice(0, 50) : [];
+  if (!ids.length) return [];
+  const infoRes = await anki('notesInfo', {notes: ids});
+  if (infoRes?.error) throw new Error('Anki note inspection failed: ' + infoRes.error);
+  const infos = Array.isArray(infoRes?.result) ? infoRes.result : [];
+  const matching = infos.filter(info => noteMatchesTargetCard(info, front, targetIdentity, {allowLegacy}));
+  return filterCandidatesInExactDeck(anki, deckName, matching);
+}
+
+async function findExistingAnkiNoteId(anki, deckName, front, targetIdentity = extractAnkiCardIdentity(front)) {
+  const deckClause = `deck:"${escapeAnkiSearchTerm(deckName)}" tag:linguaplay`;
+  let verified = [];
+  if (targetIdentity.cardKey) {
+    const keyTerm = `"lpcard:${escapeAnkiSearchTerm(targetIdentity.cardKey)}"`;
+    const query = targetIdentity.word
+      ? `${deckClause} (${keyTerm} OR "${escapeAnkiSearchTerm(targetIdentity.word)}")`
+      : `${deckClause} ${keyTerm}`;
+    const res = await queryMatchingNotes(anki, deckName, query, front, targetIdentity, {allowLegacy: true});
+    if (res === null) return null;
+    verified = res;
+  } else {
+    const plain = targetIdentity.plainFront;
+    const jpMatch = plain.match(/[\u3040-\u30ff\u4e00-\u9faf\u3400-\u4dbf]{1,24}/);
+    const token = jpMatch ? jpMatch[0] : plain.split(/\s+/).find(part => part.length >= 2) || '';
+    const query = deckClause + (token ? ` "${escapeAnkiSearchTerm(token)}"` : '');
+    const res = await queryMatchingNotes(anki, deckName, query, front, targetIdentity, {allowLegacy: true});
+    if (res === null) return null;
+    verified = res;
+  }
+  if (verified.length > 1) {
+    throw new Error('Multiple matching LinguaPlay notes exist in this Anki deck; remove duplicates before updating');
+  }
+  return verified.length === 1 ? verified[0].noteId : null;
+}
+
+async function tryUpdateExistingAnkiNote(anki, deckName, front, back, tags, onBeforeWrite, targetIdentity) {
+  const existingId = await findExistingAnkiNoteId(anki, deckName, front, targetIdentity);
+  if (existingId === null) return {updated: false};
   onBeforeWrite?.(true);
   const updatedRes = await anki('updateNoteFields', {note: {id: existingId, fields: {Front: front, Back: back}}});
-  onBeforeWrite?.(false);
-  if (updatedRes?.error) return false;
-  if (tags.length) {
-    try { await anki('addTags', {notes: [existingId], tags: tags.join(' ')}); } catch {}
+  if (updatedRes?.error) {
+    onBeforeWrite?.(false);
+    throw new Error('Anki could not update existing note: ' + updatedRes.error);
   }
-  return true;
+  // Note field write is confirmed; retain newly uploaded media even if tagging subsequently fails.
+  let tagWarning = '';
+  if (tags.length) {
+    try {
+      const tagRes = await anki('addTags', {notes: [existingId], tags: tags.join(' ')});
+      if (tagRes?.error) tagWarning = String(tagRes.error);
+    } catch (error) {
+      tagWarning = error?.message || 'could not apply tags';
+    }
+  }
+  return {updated: true, ...(tagWarning ? {partial: true, warning: tagWarning} : {})};
 }
 
 // Innertube Android VR Caption Extraction Bridge in Background
@@ -1237,7 +1386,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         // Anki may already have saved/updated the note, so its media must be kept.
         let noteOutcomeUnknown = false;
         let noteUpdated = false;
+        let partialWarning = '';
         try {
+          const targetIdentity = extractAnkiCardIdentity(front, back);
           const audioOnFront = cardOptions.audioPosition === 'question' && media.some(item => item.kind === 'audio');
           for (const item of media) {
             const filename = `linguaplay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${item.kind === 'image' ? 'jpg' : 'webm'}`;
@@ -1249,11 +1400,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             else if (cardOptions.audioPosition === 'question') front += `<br>[sound:${name}]`;
             else back += `<br>[sound:${name}]`;
           }
-          // When audio goes on Front, each recording gets a new filename so addNote
-          // would miss the existing note; resolve and update by stripped Front first.
+          // Resolve the card's stable LinguaPlay identity before creation whenever updating is enabled
+          // so layout switches, legacy upgrades, or moving audio off Front update the existing note.
           const setOutcomeUnknown = value => { noteOutcomeUnknown = value; };
-          if (audioOnFront && cardOptions.updateExisting) {
-            noteUpdated = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown);
+          if (cardOptions.updateExisting && (targetIdentity.cardKey || audioOnFront)) {
+            const updateResult = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown, targetIdentity);
+            noteUpdated = updateResult.updated;
+            if (updateResult.partial) partialWarning = updateResult.warning || 'could not apply tags';
           }
           if (!noteUpdated) {
             noteOutcomeUnknown = true;
@@ -1265,7 +1418,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (data.error) {
               if (/duplicate/i.test(String(data.error))) {
                 if (cardOptions.updateExisting) {
-                  noteUpdated = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown);
+                  const updateResult = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown, targetIdentity);
+                  noteUpdated = updateResult.updated;
+                  if (updateResult.partial) partialWarning = updateResult.warning || 'could not apply tags';
                 }
                 if (!noteUpdated) {
                   await removeAnkiMedia(anki, stored);
@@ -1289,6 +1444,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({
           success: true,
           ...(noteUpdated ? {updated: true} : {}),
+          ...(partialWarning ? {partial: true, warning: partialWarning} : {}),
           ...(stored.length ? {media: stored.length} : {})
         });
       } catch (error) { sendResponse({success: false, error: error.message}); }

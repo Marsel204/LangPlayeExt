@@ -178,6 +178,17 @@
       const showRomaji = isHintVisible(s.romaji, 'romaji');
       const useSentence = s.questionLayout === 'sentence';
 
+      const active = document.activeElement;
+      let restoreFocusSelector = '';
+      if (active && previewEl.contains?.(active)) {
+        const hintKey = active.dataset?.pvHint;
+        if (hintKey && ['furigana', 'romaji', 'translation'].includes(hintKey)) {
+          restoreFocusSelector = `[data-pv-hint="${hintKey}"]`;
+        } else if (active.dataset?.pvSource) {
+          restoreFocusSelector = '[data-pv-source="true"]';
+        }
+      }
+
       if (!showingAnswer) {
         const jpMarkup = useSentence
           ? api.buildSentenceJapaneseHtml(SAMPLE_CARD.sentence, SAMPLE_CARD.word, SAMPLE_TOKENS, { showFurigana: showFuri, coverage: s.coverage })
@@ -218,9 +229,10 @@
           : '';
         const translationMarkup = s.translation === 'off'
           ? ''
-          : (s.translation === 'answer' || hints.translation)
+          : s.translation === 'answer'
             ? `<p class="anki-pv-translation" lang="en">${api.escapeHtmlText(SAMPLE_CARD.sentence_en)}</p>`
-            : `<div class="anki-pv-hints"><button type="button" class="anki-pv-hint-btn" data-pv-hint="translation" aria-pressed="false">Show English sentence</button></div>`;
+            : `<div class="anki-pv-hints"><button type="button" class="anki-pv-hint-btn" data-pv-hint="translation" aria-pressed="${String(hints.translation)}">${hints.translation ? 'Hide English sentence' : 'Show English sentence'}</button></div>` +
+              (hints.translation ? `<p class="anki-pv-translation" lang="en">${api.escapeHtmlText(SAMPLE_CARD.sentence_en)}</p>` : '');
 
         previewEl.innerHTML =
           `<p class="anki-pv-jp anki-pv-headword" lang="ja">${headword}</p>` +
@@ -235,6 +247,10 @@
           (s.grammarNote ? `<details class="anki-pv-detail"><summary>Short grammar note</summary><p>${api.escapeHtmlText(SAMPLE_CARD.grammar_note)}</p></details>` : '') +
           (screenshotEnabled ? `<details class="anki-pv-detail"><summary>Scene image · optional</summary><p>A captured video frame appears here when available. This preview uses example text.</p></details>` : '') +
           (s.sourceLink ? `<button type="button" class="anki-pv-source-btn" data-pv-source="true">Original video · ${SAMPLE_CARD.timestamp_label} ↗</button>` : '');
+      }
+
+      if (restoreFocusSelector) {
+        previewEl.querySelector?.(restoreFocusSelector)?.focus?.({ preventScroll: true });
       }
 
       if (flipBtn) {

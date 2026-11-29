@@ -26,8 +26,21 @@ async function until(fn, label, timeout = 15000) {
 }
 
 const ankiNotes = new Map();
+const ankiCards = new Map();
 let nextNoteId = 700;
+let nextCardId = 1700;
 const ankiActions = [];
+
+function stripHtmlForAnkiCheck(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\[sound:[^\]]+\]/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const server = http.createServer((req, res) => {
   let body = '';
@@ -70,20 +83,45 @@ const server = http.createServer((req, res) => {
     if (payload.action === 'version') {
       result = 6;
     } else if (payload.action === 'addNote') {
-      const existing = [...ankiNotes.values()].find(n => n.fields.Front === payload.params.note.fields.Front);
+      const incomingPlain = stripHtmlForAnkiCheck(payload.params.note.fields.Front);
+      const existing = [...ankiNotes.values()].find(n => stripHtmlForAnkiCheck(n.fields.Front) === incomingPlain);
       if (existing) {
         error = 'cannot create note because it is a duplicate';
       } else {
         result = nextNoteId++;
-        ankiNotes.set(result, { noteId: result, ...payload.params.note });
+        const cardId = nextCardId++;
+        ankiNotes.set(result, { noteId: result, cards: [cardId], modelName: payload.params.note.modelName || 'Basic', ...payload.params.note });
+        ankiCards.set(cardId, { cardId, deckName: payload.params.note.deckName, note: result });
       }
     } else if (payload.action === 'findNotes') {
-      result = [...ankiNotes.keys()];
+      const q = String(payload.params?.query || '');
+      const deckMatch = q.match(/deck:"([^"]*)"/);
+      const deckPrefix = deckMatch ? deckMatch[1] : '';
+      const requireTag = /\btag:linguaplay\b/i.test(q);
+      const rest = q.replace(/deck:"[^"]*"/g, '');
+      const orMatch = rest.match(/\(([^)]+)\)/);
+      const orTerms = orMatch ? [...orMatch[1].matchAll(/"([^"]+)"/g)].map(m => m[1]) : [];
+      const andTerms = [...rest.replace(/\([^)]+\)/g, '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
+      result = [...ankiNotes.values()].filter(n => {
+        if (deckPrefix && n.deckName !== deckPrefix && !n.deckName.startsWith(deckPrefix + '::')) return false;
+        if (requireTag && !(n.tags || []).some(t => t.toLowerCase() === 'linguaplay')) return false;
+        const haystack = `${n.fields.Front}\n${n.fields.Back}`;
+        if (orTerms.length && !orTerms.some(term => haystack.includes(term))) return false;
+        return andTerms.every(term => haystack.includes(term));
+      }).map(n => n.noteId);
     } else if (payload.action === 'notesInfo') {
       result = payload.params.notes.map(id => {
         const n = ankiNotes.get(id);
-        return { noteId: id, fields: { Front: { value: n.fields.Front }, Back: { value: n.fields.Back } } };
-      });
+        return n ? {
+          noteId: id,
+          modelName: n.modelName || 'Basic',
+          tags: [...(n.tags || [])],
+          cards: [...(n.cards || [])],
+          fields: { Front: { value: n.fields.Front }, Back: { value: n.fields.Back } }
+        } : null;
+      }).filter(Boolean);
+    } else if (payload.action === 'cardsInfo') {
+      result = payload.params.cards.map(id => ankiCards.get(id)).filter(Boolean);
     } else if (payload.action === 'updateNoteFields') {
       const n = ankiNotes.get(payload.params.note.id);
       n.fields = { ...n.fields, ...payload.params.note.fields };
@@ -226,8 +264,17 @@ try {
   assert.equal(kanaState.romaji, 'tap');
   assert.equal(kanaState.saveState, 'Unsaved changes');
   assert.equal(kanaState.hasHintBtn, true);
-  await evaluate(options, `document.querySelector('[data-pv-hint="romaji"]').click();`);
-  assert.ok(await evaluate(options, `document.getElementById('anki-preview-card').textContent.includes('Maiasa, pan o taberu.')`));
+  const hintCheck = await evaluate(options, `(() => {
+    const btn = document.querySelector('[data-pv-hint="romaji"]');
+    btn.focus();
+    btn.click();
+    return {
+      revealed: document.getElementById('anki-preview-card').textContent.includes('Maiasa, pan o taberu.'),
+      focusedHint: document.activeElement?.dataset?.pvHint || ''
+    };
+  })()`);
+  assert.equal(hintCheck.revealed, true);
+  assert.equal(hintCheck.focusedHint, 'romaji');
 
   // 4. Customize sizes, advanced options, and save settings; verify persistence across reload.
   await evaluate(options, `(() => {
@@ -348,6 +395,17 @@ try {
   assert.equal(ankiNotes.size, 1);
   assert.ok(ankiNotes.get(700).fields.Back.includes('house cat [Role: subject of いる]'));
   assert.ok(ankiNotes.get(700).fields.Back.includes('https://www.youtube.com/watch?v=lpcustom01'));
+
+  // Saving a second word from the same sentence ("いる") creates a second distinct note instead of colliding.
+  await evaluate(youtube, 'document.querySelectorAll(".linguaplay-yt-token")[2].click()');
+  await until(() => evaluate(youtube, 'document.getElementById("lp-active-word").textContent === "いる"'), 'second word selected');
+  await evaluate(youtube, 'document.getElementById("lp-quick-anki-btn").click()');
+  const secondWordStatus = await until(async () => {
+    const t = (await evaluate(youtube, 'document.getElementById("lp-quick-anki-btn").textContent')).trim();
+    return /^[✓⚠✗]/.test(t) ? t : '';
+  }, 'second word save status');
+  assert.equal(secondWordStatus, '✓ Added to Anki · stored locally');
+  assert.equal(ankiNotes.size, 2);
 
   console.log(JSON.stringify({
     browser: (await rpc('Browser.getVersion')).product,

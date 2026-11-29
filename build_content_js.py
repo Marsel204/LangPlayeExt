@@ -642,6 +642,7 @@ content_code = r"""/**
   let drawerContextSentence = '';
   let drawerContextNeighbors = {previous: '', next: ''};
   let drawerActiveWord = '';
+  let drawerActiveWordStart = null;
   let activeGrammarHighlight = null;
   let drawerGrammarMatches = [];
   let askSenseiQuestion = null;
@@ -709,6 +710,7 @@ content_code = r"""/**
     return LinguaPlayAnkiCard.buildAnkiCardFields(card, meaningHtml, ankiCardSettings, {
       tokenize,
       getWordReading,
+      targetStart: drawerActiveWordStart,
       generateSentenceRomaji: (sent, target) => {
         if (!window.wanakana?.toRomaji && !japaneseParser?.cached(sent)) return '';
         return generateSentenceRomaji(sent, target);
@@ -725,8 +727,10 @@ content_code = r"""/**
       sendOwnedMessage('SAVE_CARD', {card}),
       addCardToAnki(fields, media)
     ]);
-    const ankiStatus = anki.updated ? 'Updated in Anki' : anki.duplicate ? 'Already in Anki' : 'Added to Anki';
-    if (local.success && anki.success) return '✓ ' + ankiStatus + ' · stored locally';
+    const ankiStatus = anki.updated
+      ? (anki.partial ? `Updated in Anki (tags failed: ${anki.warning || 'unknown error'})` : 'Updated in Anki')
+      : anki.duplicate ? 'Already in Anki' : 'Added to Anki';
+    if (local.success && anki.success) return (anki.partial ? '⚠ ' : '✓ ') + ankiStatus + ' · stored locally';
     if (local.success) return '⚠ Kept locally — Anki: ' + anki.error;
     if (anki.success) return '⚠ ' + ankiStatus + ' — local copy failed: ' + local.error;
     return '✗ Not added: local: ' + local.error + '; Anki: ' + anki.error;
@@ -3026,6 +3030,7 @@ Respond in JSON only:
     const contextVersion = drawerContextVersion;
     const leadingWhitespace = (sentenceContext || '').length - (sentenceContext || '').trimStart().length;
     const selectedStart = Number.isInteger(token.start) ? token.start - leadingWhitespace : null;
+    drawerActiveWordStart = Number.isInteger(selectedStart) && selectedStart >= 0 ? selectedStart : null;
     let definitionBase = null;
     function updateDefinition(selected) {
       const base = selected.baseForm || selected.surface;
@@ -3051,6 +3056,7 @@ Respond in JSON only:
           if (morpheme) selected = japaneseParser.readingToken(morpheme);
         }
         if (selected) {
+          if (drawerActiveWordStart === null && Number.isInteger(selected.start) && selected.start >= 0) drawerActiveWordStart = selected.start;
           drawerActiveReading = {furigana: selected.furigana, romaji: selected.romaji};
           romajiEl.textContent = `${selected.furigana} (${selected.romaji})`;
           posEl.textContent = selected.baseForm !== token.surface ? `(Base: ${selected.baseForm})` : '';
@@ -5247,7 +5253,7 @@ Respond with ONLY valid JSON:
     subtitleRenderVersion++; drawerContextVersion++;
     installSubtitleTimeline([], {source: 'reset'});
     timelineIndex = null; renderedSentence = ''; activeLiveSentence = '';
-    drawerContextSentence = ''; drawerActiveWord = ''; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
+    drawerContextSentence = ''; drawerActiveWord = ''; drawerActiveWordStart = null; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
     updateWordStatusControls();
     drawerContextNeighbors = {previous: '', next: ''}; drawerContextCue = null;
     lastAiData = null; activeAnalysis = null;

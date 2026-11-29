@@ -32,7 +32,7 @@ test('card HTML highlights source text without splitting generated entities', as
   const h = await create({}, {fetch: async c => c.category === 'anki' ? response({result: 123}) : response([[['translation']]])});
   h.select('amp', '& amp');
   await h.click('lp-quick-anki-btn');
-  const note = JSON.parse(h.calls.find(c => c.category === 'anki').options.body).params.note;
+  const note = JSON.parse(h.calls.find(c => c.category === 'anki' && JSON.parse(c.options.body).action === 'addNote').options.body).params.note;
   assert.ok(note.fields.Back.includes('&amp; <mark class="lp-anki-mark">amp</mark>'));
   assert.ok(!note.fields.Back.includes('&<mark'));
 });
@@ -47,10 +47,10 @@ test('Quick Add sends only fields to the worker, which owns Anki settings', asyn
   await flush();
   assert.equal(h.elements.get('lp-quick-anki-btn').textContent, '✓ Added to Anki · stored locally');
   const requests = h.calls.filter(c => c.category === 'anki');
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].context, 'worker');
-  assert.equal(requests[0].url, 'http://localhost:8765/anki');
-  const {note} = JSON.parse(requests[0].options.body).params;
+  assert.deepEqual(requests.map(r => JSON.parse(r.options.body).action), ['findNotes', 'addNote']);
+  assert.ok(requests.every(r => r.context === 'worker'));
+  assert.ok(requests.every(r => r.url === 'http://localhost:8765/anki'));
+  const {note} = JSON.parse(requests.find(r => JSON.parse(r.options.body).action === 'addNote').options.body).params;
   assert.equal(note.deckName, 'Configured deck');
   assert.equal(note.modelName, 'Basic');
   assert.deepEqual(note.tags, ['linguaplay', 'youtube']);
@@ -82,7 +82,7 @@ async function saveEnrichedCard(ai, {reading = {furigana: KANA, romaji: ROMAJI},
   await h.worker.drain();
   await flush();
   assert.equal(h.elements.get('lp-ai-anki-btn').textContent, '✓ Added to Anki · stored locally');
-  const request = h.calls.find(c => c.category === 'anki');
+  const request = h.calls.find(c => c.category === 'anki' && JSON.parse(c.options.body).action === 'addNote');
   assert.equal(request.context, 'worker');
   return {h, prompt, shown, card: h.storage.state.linguaplay_cards[0], note: JSON.parse(request.options.body).params.note};
 }

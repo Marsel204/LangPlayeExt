@@ -212,19 +212,34 @@
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
-  function highlightSpanRange(sentence, targetWord) {
+  function computeAnkiCardKey(word, sentence) {
+    const raw = `${String(word || '').trim()}\u0000${String(sentence || '').trim()}`;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+    }
+    return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  }
+
+  function highlightSpanRange(sentence, targetWord, targetStart = null) {
     const cleanSent = String(sentence || '');
     const cleanWord = String(targetWord || '');
     if (!cleanSent || !cleanWord) return null;
+    if (Number.isInteger(targetStart) && targetStart >= 0 && cleanSent.slice(targetStart, targetStart + cleanWord.length) === cleanWord) {
+      return { start: targetStart, end: targetStart + cleanWord.length };
+    }
     const idx = cleanSent.indexOf(cleanWord);
     if (idx < 0) return null;
     return { start: idx, end: idx + cleanWord.length };
   }
 
-  function buildSentenceJapaneseHtml(sentence, targetWord, tokens, { showFurigana = true, coverage = 'sentence', getWordReading = null } = {}) {
+  function buildSentenceJapaneseHtml(sentence, targetWord, tokens, { showFurigana = true, coverage = 'sentence', getWordReading = null, targetStart = null, targetReading = '' } = {}) {
     const text = String(sentence || '');
     if (!text) return '';
-    const targetSpan = highlightSpanRange(text, targetWord);
+    const targetSpan = highlightSpanRange(text, targetWord, targetStart);
     const list = Array.isArray(tokens) && tokens.length ? tokens : [{ surface: text, furigana: getWordReading ? getWordReading(text)?.furigana : '', start: 0, end: text.length }];
 
     let out = '';
@@ -245,17 +260,20 @@
       const tokenFurigana = tk.furigana || tk.reading || (getWordReading ? getWordReading(tk.surface)?.furigana : '');
       const allowFuri = showFurigana && (coverage === 'sentence' || overlapsTarget);
 
-      if (targetSpan && start < targetSpan.start && end > targetSpan.start) {
-        // Token contains target word inside it: split carefully so <mark> wraps target substring cleanly.
-        const innerStart = targetSpan.start - start;
+      if (targetSpan && overlapsTarget && (start < targetSpan.start || end > targetSpan.end)) {
+        // Token straddles either boundary of the target span: isolate only the overlapping substring inside <mark>.
+        const innerStart = Math.max(start, targetSpan.start) - start;
         const innerEnd = Math.min(end, targetSpan.end) - start;
         const pre = tk.surface.slice(0, innerStart);
         const mid = tk.surface.slice(innerStart, innerEnd);
         const post = tk.surface.slice(innerEnd);
-        const midFuri = getWordReading ? getWordReading(mid)?.furigana : '';
-        out += escapeHtmlText(pre);
-        out += `<mark class="lp-anki-mark">${buildTokenRubyHtml(mid, midFuri, showFurigana)}</mark>`;
-        out += escapeHtmlText(post);
+        const allowOutsideFuri = showFurigana && coverage === 'sentence';
+        const preFuri = pre && getWordReading ? getWordReading(pre)?.furigana : '';
+        const midFuri = (mid && getWordReading ? getWordReading(mid)?.furigana : '') || (mid === targetWord ? targetReading : '');
+        const postFuri = post && getWordReading ? getWordReading(post)?.furigana : '';
+        if (pre) out += buildTokenRubyHtml(pre, preFuri, allowOutsideFuri);
+        if (mid) out += `<mark class="lp-anki-mark">${buildTokenRubyHtml(mid, midFuri, showFurigana)}</mark>`;
+        if (post) out += buildTokenRubyHtml(post, postFuri, allowOutsideFuri);
       } else {
         const piece = buildTokenRubyHtml(tk.surface, tokenFurigana, allowFuri);
         out += overlapsTarget ? `<mark class="lp-anki-mark">${piece}</mark>` : piece;
@@ -331,6 +349,7 @@
       `.lp-anki-source{margin-top:14px;padding-top:10px;border-top:1px solid var(--lp-border);font-size:12px;color:var(--lp-muted);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;}` +
       `.lp-anki-source-link{color:var(--lp-accent);font-weight:600;text-decoration:none;}` +
       `.lp-anki-card img{max-width:100%;border-radius:8px;margin-top:10px;}` +
+      `.lp-anki-card-key{display:none!important;}` +
       `</style>`;
   }
 
@@ -352,16 +371,20 @@
     const sourceUrl = sanitizeHttpUrl(card?.source_url || '');
     const tokens = typeof helpers.tokenize === 'function' && sentence ? helpers.tokenize(sentence) : helpers.tokens || null;
     const getWordReading = typeof helpers.getWordReading === 'function' ? helpers.getWordReading : null;
+    const targetStart = Number.isInteger(helpers.targetStart) && helpers.targetStart >= 0
+      ? helpers.targetStart
+      : (Number.isInteger(card?.targetStart) && card.targetStart >= 0 ? card.targetStart : null);
+    const cardKey = computeAnkiCardKey(word, sentence);
 
     const style = buildCardStyleBlock(s);
     const useSentenceFront = s.questionLayout === 'sentence' && !!sentence;
 
     const frontJpAlways = useSentenceFront
-      ? buildSentenceJapaneseHtml(sentence, word, tokens, { showFurigana: s.furigana === 'always', coverage: s.coverage, getWordReading })
+      ? buildSentenceJapaneseHtml(sentence, word, tokens, { showFurigana: s.furigana === 'always', coverage: s.coverage, getWordReading, targetStart, targetReading: reading })
       : `<mark class="lp-anki-mark">${buildTokenRubyHtml(word, reading, s.furigana === 'always')}</mark>`;
 
     const frontJpWithFuri = useSentenceFront
-      ? buildSentenceJapaneseHtml(sentence, word, tokens, { showFurigana: true, coverage: s.coverage, getWordReading })
+      ? buildSentenceJapaneseHtml(sentence, word, tokens, { showFurigana: true, coverage: s.coverage, getWordReading, targetStart, targetReading: reading })
       : `<mark class="lp-anki-mark">${buildTokenRubyHtml(word, reading, true)}</mark>`;
 
     const frontRomajiHtml = buildCardRomajiHtml(
@@ -379,6 +402,9 @@
       ? 'What does the highlighted word mean here?'
       : 'What does this word mean?';
 
+    const frontMeta = `<span class="lp-anki-card-key" hidden aria-hidden="true">lpcard:${cardKey}</span>`;
+    const backMeta = `<span class="lp-anki-card-key" hidden aria-hidden="true" data-lp-card-key="${cardKey}" data-lp-word="${escapeHtmlAttr(word.slice(0, 200))}" data-lp-sentence="${escapeHtmlAttr(sentence.slice(0, 1000))}"></span>`;
+
     let frontBody = `<div class="lp-anki-card lp-anki-front">` +
       `<p class="lp-anki-prompt">${frontPrompt}</p>` +
       `<p class="lp-anki-jp" lang="ja">${frontJpAlways}</p>`;
@@ -392,7 +418,7 @@
     if (s.romaji === 'tap' && frontRomajiHtml) {
       frontBody += `<details class="lp-anki-hint"><summary>Show romaji</summary><p class="lp-anki-romaji" lang="ja-Latn">${frontRomajiHtml}</p></details>`;
     }
-    frontBody += `</div>`;
+    frontBody += frontMeta + `</div>`;
 
     // Answer side (note: Anki Basic displays {{FrontSide}} above <hr id=answer> and {{Back}} below).
     const headwordHtml = buildTokenRubyHtml(word, reading, s.furigana !== 'off');
@@ -409,7 +435,9 @@
       const backSentenceJp = buildSentenceJapaneseHtml(sentence, word, tokens, {
         showFurigana: s.furigana !== 'off',
         coverage: s.coverage,
-        getWordReading
+        getWordReading,
+        targetStart,
+        targetReading: reading
       });
       const backRomajiHtml = s.romaji !== 'off'
         ? buildCardRomajiHtml(sentence, word, romaji, {
@@ -444,7 +472,7 @@
       backBody += `<div class="lp-anki-source"><span>${caption}</span>${action}</div>`;
     }
 
-    backBody += `</div>`;
+    backBody += backMeta + `</div>`;
 
     return {
       Front: style + frontBody,
@@ -464,6 +492,7 @@
     parseAnkiTagList,
     normalizeAnkiCardSettings,
     detectAnkiCardPreset,
+    computeAnkiCardKey,
     buildTokenRubyHtml,
     buildSentenceJapaneseHtml,
     buildCardRomajiHtml,
@@ -1271,6 +1300,7 @@
   let drawerContextSentence = '';
   let drawerContextNeighbors = {previous: '', next: ''};
   let drawerActiveWord = '';
+  let drawerActiveWordStart = null;
   let activeGrammarHighlight = null;
   let drawerGrammarMatches = [];
   let askSenseiQuestion = null;
@@ -1338,6 +1368,7 @@
     return LinguaPlayAnkiCard.buildAnkiCardFields(card, meaningHtml, ankiCardSettings, {
       tokenize,
       getWordReading,
+      targetStart: drawerActiveWordStart,
       generateSentenceRomaji: (sent, target) => {
         if (!window.wanakana?.toRomaji && !japaneseParser?.cached(sent)) return '';
         return generateSentenceRomaji(sent, target);
@@ -1354,8 +1385,10 @@
       sendOwnedMessage('SAVE_CARD', {card}),
       addCardToAnki(fields, media)
     ]);
-    const ankiStatus = anki.updated ? 'Updated in Anki' : anki.duplicate ? 'Already in Anki' : 'Added to Anki';
-    if (local.success && anki.success) return '✓ ' + ankiStatus + ' · stored locally';
+    const ankiStatus = anki.updated
+      ? (anki.partial ? `Updated in Anki (tags failed: ${anki.warning || 'unknown error'})` : 'Updated in Anki')
+      : anki.duplicate ? 'Already in Anki' : 'Added to Anki';
+    if (local.success && anki.success) return (anki.partial ? '⚠ ' : '✓ ') + ankiStatus + ' · stored locally';
     if (local.success) return '⚠ Kept locally — Anki: ' + anki.error;
     if (anki.success) return '⚠ ' + ankiStatus + ' — local copy failed: ' + local.error;
     return '✗ Not added: local: ' + local.error + '; Anki: ' + anki.error;
@@ -3655,6 +3688,7 @@ Respond in JSON only:
     const contextVersion = drawerContextVersion;
     const leadingWhitespace = (sentenceContext || '').length - (sentenceContext || '').trimStart().length;
     const selectedStart = Number.isInteger(token.start) ? token.start - leadingWhitespace : null;
+    drawerActiveWordStart = Number.isInteger(selectedStart) && selectedStart >= 0 ? selectedStart : null;
     let definitionBase = null;
     function updateDefinition(selected) {
       const base = selected.baseForm || selected.surface;
@@ -3680,6 +3714,7 @@ Respond in JSON only:
           if (morpheme) selected = japaneseParser.readingToken(morpheme);
         }
         if (selected) {
+          if (drawerActiveWordStart === null && Number.isInteger(selected.start) && selected.start >= 0) drawerActiveWordStart = selected.start;
           drawerActiveReading = {furigana: selected.furigana, romaji: selected.romaji};
           romajiEl.textContent = `${selected.furigana} (${selected.romaji})`;
           posEl.textContent = selected.baseForm !== token.surface ? `(Base: ${selected.baseForm})` : '';
@@ -5876,7 +5911,7 @@ Respond with ONLY valid JSON:
     subtitleRenderVersion++; drawerContextVersion++;
     installSubtitleTimeline([], {source: 'reset'});
     timelineIndex = null; renderedSentence = ''; activeLiveSentence = '';
-    drawerContextSentence = ''; drawerActiveWord = ''; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
+    drawerContextSentence = ''; drawerActiveWord = ''; drawerActiveWordStart = null; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
     updateWordStatusControls();
     drawerContextNeighbors = {previous: '', next: ''}; drawerContextCue = null;
     lastAiData = null; activeAnalysis = null;
