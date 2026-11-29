@@ -92,13 +92,15 @@ Switch to **Sensei Chat** to ask about the selected sentence. Use a prompt such 
 
 Sensei uses the model or combo configured in 9Router. Its answers depend on the model and should be checked when a reading or explanation seems uncertain.
 
-### 4. Save useful words to Anki
+### 4. Save and customize Anki cards
 
-Click **Quick Add to Anki** to save the selected word with its reading, meaning, and sentence context. After an AI breakdown, **Save Enriched AI Card to Anki** saves an enriched card.
+Click **Save card** (Quick Add) to save the selected word with its reading, meaning, sentence context, optional grammar note, and video timestamp link. After an AI breakdown, **Save enriched card** updates an existing matching Anki note in place (preserving review history) or creates a new card.
 
-Both buttons use your configured AnkiConnect URL and deck and keep a local copy. Create that deck in Anki first. The result states what completed: **Added to Anki · stored locally**, **Kept locally — Anki: …**, or a local-storage failure. An existing duplicate is reported as **Already in Anki**. Kana readings and romaji are stored separately.
+Both buttons use your configured AnkiConnect URL and deck and keep a local copy. Create that deck in Anki first. The result states what completed: **Added to Anki · stored locally**, **Updated in Anki · stored locally**, **Already in Anki · stored locally**, **Kept locally — Anki: …**, or a local-storage failure. Kana readings and romaji are stored separately.
 
-Anki cards also get a screenshot of the paused frame and the audio of the selected line. Saving replays that line once to record it, then returns playback to where you were. Turn either off in Settings → Anki connection. Protected video (Netflix and similar) cannot be captured, so those cards are saved as text, and YouTube live captions have no line timing, so they get a screenshot only. The local collection stores text only.
+Open **Settings → Anki cards** to tailor cards to your reading level with a live interactive preview: choose **Beginner support** (furigana over kanji and full-sentence romaji on the front), **Kana practice**, or **Kanji practice**, or fine-tune furigana/romaji visibility, text sizes, line spacing, card theme, question layout, grammar notes, video links, audio placement, and extra tags independently of subtitle settings.
+
+Anki cards also get a screenshot of the paused frame and the audio of the selected line. Saving replays that line once to record it, then returns playback to where you were. Turn either off in Settings → Anki cards → More card options. Protected video (Netflix and similar) cannot be captured, so those cards are saved as text, and YouTube live captions have no line timing, so they get a screenshot only. The local collection stores text only.
 
 Click the extension's toolbar icon to open Settings and choose **Export TSV File** to export the collection later. The export contains sentence, word, kana reading, and meaning columns, including the sentence translation when available. The TSV retains the historical `LinguaPlay Japanese Immersion` deck header.
 

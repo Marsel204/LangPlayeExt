@@ -33,7 +33,8 @@ test('card HTML highlights source text without splitting generated entities', as
   h.select('amp', '& amp');
   await h.click('lp-quick-anki-btn');
   const note = JSON.parse(h.calls.find(c => c.category === 'anki').options.body).params.note;
-  assert.ok(note.fields.Back.includes('&amp; <b>amp</b>'));
+  assert.ok(note.fields.Back.includes('&amp; <mark class="lp-anki-mark">amp</mark>'));
+  assert.ok(!note.fields.Back.includes('&<mark'));
 });
 
 test('Quick Add sends only fields to the worker, which owns Anki settings', async () => {
@@ -97,7 +98,7 @@ for (const [name, values] of [
     assert.ok(note.fields.Back.includes(EN));
     assert.equal(card.reading, KANA);
     assert.equal(card.romaji, ROMAJI);
-    assert.ok(note.fields.Front.includes('>neko</span>'));
+    assert.ok(note.fields.Front.includes('>neko</strong>'));
     assert.ok(!note.fields.Front.includes('ねこ (neko)'));
     assert.equal(card.meaning, 'cat [Role: Subject marked by が]');
   });
@@ -113,7 +114,7 @@ for (const [name, translation] of [
     assert.equal(card.sentence_en, '');
     assert.ok(!note.fields.Back.includes('[object Object]'));
     assert.ok(!note.fields.Back.includes('There is a cat.'));
-    assert.ok(!note.fields.Back.includes('font-size:0.9em'));
+    assert.ok(!note.fields.Back.includes('class="lp-anki-translation"'));
   });
 }
 

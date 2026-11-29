@@ -105,11 +105,18 @@ async function evictLyricsCaches() {
 }
 function validatedCard(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid card');
-  const allowed = new Set(['word','reading','romaji','meaning','sentence','sentence_en','date']);
+  const allowed = new Set(['word','reading','romaji','meaning','sentence','sentence_en','date','source_url','video_title','timestamp_label','grammar_note']);
   if (typeof value.word !== 'string' || !value.word.trim()) throw new Error('Card word is required');
   const card = {};
   for (const [key, text] of Object.entries(value)) {
     if (!allowed.has(key) || typeof text !== 'string' || text.length > 4000) throw new Error('Invalid card field: ' + key);
+    if (key === 'source_url' && text.trim()) {
+      let url;
+      try { url = new URL(text.trim()); } catch { throw new Error('Invalid card field: source_url'); }
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid card field: source_url');
+      card[key] = url.href;
+      continue;
+    }
     card[key] = text;
   }
   return card;
@@ -429,13 +436,32 @@ async function importOwnedProgress(data, mode = 'merge') {
 async function saveOwnedCard(card) {
   const result = await localStorageCall('get', ['linguaplay_cards']);
   if (result.linguaplay_cards !== undefined && !Array.isArray(result.linguaplay_cards)) throw new Error('Stored card collection is invalid; it was left unchanged');
-  const cards = [...(result.linguaplay_cards || []), card];
+  const existing = result.linguaplay_cards || [];
+  const cards = [...existing];
+  const matchIdx = cards.findLastIndex(item => item && item.word === card.word && (item.sentence || '') === (card.sentence || ''));
+  if (matchIdx >= 0) {
+    const prev = cards[matchIdx];
+    cards[matchIdx] = {
+      ...prev,
+      ...card,
+      reading: card.reading || prev.reading || '',
+      romaji: card.romaji || prev.romaji || '',
+      meaning: card.meaning || prev.meaning || '',
+      sentence_en: card.sentence_en || prev.sentence_en || '',
+      grammar_note: card.grammar_note || prev.grammar_note || '',
+      source_url: card.source_url || prev.source_url || '',
+      video_title: card.video_title || prev.video_title || '',
+      timestamp_label: card.timestamp_label || prev.timestamp_label || ''
+    };
+  } else {
+    cards.push(card);
+  }
   try { await localStorageCall('set', {linguaplay_cards: cards}); }
   catch {
     await evictLyricsCaches();
     await localStorageCall('set', {linguaplay_cards: cards});
   }
-  return {success: true, count: cards.length};
+  return {success: true, count: cards.length, updated: matchIdx >= 0};
 }
 
 async function recordOwnedStudyHistory(request, sender) {
@@ -966,6 +992,77 @@ async function removeAnkiMedia(anki, names) {
   }
 }
 
+function getAnkiCardWorkerOptions(raw) {
+  const src = isPlainObject(raw) ? raw : {};
+  const tags = ['linguaplay', 'youtube'];
+  const seen = new Set(tags);
+  if (typeof src.customTags === 'string') {
+    for (const part of src.customTags.split(/[\s,]+/)) {
+      const clean = part.replace(/["'<>\\]/g, '').trim();
+      if (!clean || clean.length > 48 || seen.has(clean.toLowerCase())) continue;
+      seen.add(clean.toLowerCase());
+      tags.push(clean);
+      if (tags.length >= 12) break;
+    }
+  }
+  return {
+    audioPosition: src.audioPosition === 'question' ? 'question' : 'answer',
+    updateExisting: src.updateExisting !== false,
+    tags
+  };
+}
+
+function stripAnkiSoundTags(html) {
+  return String(html || '').replace(/(?:<br\s*\/?>)*\[sound:[^\]]+\]/gi, '').trim();
+}
+
+function extractAnkiFrontSearchText(html) {
+  return stripAnkiSoundTags(html)
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<rt[\s\S]*?<\/rt>/gi, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeAnkiSearchTerm(value) {
+  return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+async function findDuplicateAnkiNoteId(anki, deckName, front) {
+  const plain = extractAnkiFrontSearchText(front);
+  const jpMatch = plain.match(/[\u3040-\u30ff\u4e00-\u9faf\u3400-\u4dbf]{1,24}/);
+  const token = jpMatch ? jpMatch[0] : plain.split(/\s+/).find(part => part.length >= 2) || '';
+  const query = `deck:"${escapeAnkiSearchTerm(deckName)}"` + (token ? ` "${escapeAnkiSearchTerm(token)}"` : '');
+  let found;
+  try { found = await anki('findNotes', {query}); } catch { return null; }
+  const ids = Array.isArray(found?.result) ? found.result.filter(id => Number.isInteger(id)).slice(0, 20) : [];
+  if (!ids.length) return null;
+  let infoRes;
+  try { infoRes = await anki('notesInfo', {notes: ids}); } catch { return null; }
+  const infos = Array.isArray(infoRes?.result) ? infoRes.result : [];
+  const targetCleanFront = stripAnkiSoundTags(front);
+  const exact = infos.find(info => Number.isInteger(info?.noteId) && info.fields?.Front?.value === front);
+  if (exact) return exact.noteId;
+  const withoutAudio = infos.find(info => Number.isInteger(info?.noteId) && stripAnkiSoundTags(info.fields?.Front?.value) === targetCleanFront);
+  if (withoutAudio) return withoutAudio.noteId;
+  const plainMatch = plain ? infos.find(info => Number.isInteger(info?.noteId) && extractAnkiFrontSearchText(info.fields?.Front?.value) === plain) : null;
+  return plainMatch ? plainMatch.noteId : null;
+}
+
+async function tryUpdateExistingAnkiNote(anki, deckName, front, back, tags, onBeforeWrite) {
+  const existingId = await findDuplicateAnkiNoteId(anki, deckName, front);
+  if (existingId === null) return false;
+  onBeforeWrite?.(true);
+  const updatedRes = await anki('updateNoteFields', {note: {id: existingId, fields: {Front: front, Back: back}}});
+  onBeforeWrite?.(false);
+  if (updatedRes?.error) return false;
+  if (tags.length) {
+    try { await anki('addTags', {notes: [existingId], tags: tags.join(' ')}); } catch {}
+  }
+  return true;
+}
+
 // Innertube Android VR Caption Extraction Bridge in Background
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'RECORD_STUDY_HISTORY' || request.action === 'CLEAR_STUDY_HISTORY') {
@@ -1111,7 +1208,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           throw new Error('Invalid Anki note fields');
         }
         const media = validatedCardMedia(request.media);
-        const config = await chrome.storage.local.get(['linguaplay_ankiconnect_url', 'linguaplay_anki_deck']);
+        const config = await chrome.storage.local.get(['linguaplay_ankiconnect_url', 'linguaplay_anki_deck', 'linguaplay_anki_card_settings']);
+        const cardOptions = getAnkiCardWorkerOptions(config.linguaplay_anki_card_settings);
+        const deckName = config.linguaplay_anki_deck || 'LinguaPlay';
         let endpoint;
         try { endpoint = new URL(config.linguaplay_ankiconnect_url || 'http://127.0.0.1:8765'); }
         catch { throw new Error('Invalid AnkiConnect URL'); }
@@ -1132,37 +1231,66 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         // Media goes in first so the note never references a missing file.
         // The worker chooses every filename; nothing from the page reaches Anki's media folder name.
         const stored = [];
+        let front = fields.Front;
         let back = fields.Back;
-        // Set while addNote has been sent but not answered: Anki may already have
-        // saved the note, so its media must be kept.
+        // Set while addNote or updateNoteFields has been sent but not answered:
+        // Anki may already have saved/updated the note, so its media must be kept.
         let noteOutcomeUnknown = false;
+        let noteUpdated = false;
         try {
+          const audioOnFront = cardOptions.audioPosition === 'question' && media.some(item => item.kind === 'audio');
           for (const item of media) {
             const filename = `linguaplay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${item.kind === 'image' ? 'jpg' : 'webm'}`;
             const result = await anki('storeMediaFile', {filename, data: item.data}, 15000);
             if (result.error) throw new Error('Anki could not store card media: ' + result.error);
             const name = typeof result.result === 'string' && /^[\w.-]{1,128}$/.test(result.result) ? result.result : filename;
             stored.push(name);
-            back += item.kind === 'image' ? `<br><img src="${name}">` : `<br>[sound:${name}]`;
+            if (item.kind === 'image') back += `<br><img src="${name}">`;
+            else if (cardOptions.audioPosition === 'question') front += `<br>[sound:${name}]`;
+            else back += `<br>[sound:${name}]`;
           }
-          noteOutcomeUnknown = true;
-          const data = await anki('addNote', {note: {
-            deckName: config.linguaplay_anki_deck || 'LinguaPlay', modelName: 'Basic',
-            fields: {Front: fields.Front, Back: back}, tags: ['linguaplay', 'youtube']
-          }});
-          noteOutcomeUnknown = false;
-          if (data.error) {
-            if (/duplicate/i.test(String(data.error))) { await removeAnkiMedia(anki, stored); sendResponse({success: true, duplicate: true}); return; }
-            const error = String(data.error);
-            throw new Error(/deck.*not found/i.test(error) ? error + '; create the configured deck in Anki, then retry' : error);
+          // When audio goes on Front, each recording gets a new filename so addNote
+          // would miss the existing note; resolve and update by stripped Front first.
+          const setOutcomeUnknown = value => { noteOutcomeUnknown = value; };
+          if (audioOnFront && cardOptions.updateExisting) {
+            noteUpdated = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown);
           }
-          // No error and no id is not a rejection either; keep the media.
-          if (data.result == null) { noteOutcomeUnknown = true; throw new Error('AnkiConnect did not confirm a note'); }
+          if (!noteUpdated) {
+            noteOutcomeUnknown = true;
+            const data = await anki('addNote', {note: {
+              deckName, modelName: 'Basic',
+              fields: {Front: front, Back: back}, tags: cardOptions.tags
+            }});
+            noteOutcomeUnknown = false;
+            if (data.error) {
+              if (/duplicate/i.test(String(data.error))) {
+                if (cardOptions.updateExisting) {
+                  noteUpdated = await tryUpdateExistingAnkiNote(anki, deckName, front, back, cardOptions.tags, setOutcomeUnknown);
+                }
+                if (!noteUpdated) {
+                  await removeAnkiMedia(anki, stored);
+                  sendResponse({success: true, duplicate: true});
+                  return;
+                }
+              } else {
+                const error = String(data.error);
+                throw new Error(/deck.*not found/i.test(error) ? error + '; create the configured deck in Anki, then retry' : error);
+              }
+            } else if (data.result == null) {
+              // No error and no id is not a rejection either; keep the media.
+              noteOutcomeUnknown = true;
+              throw new Error('AnkiConnect did not confirm a note');
+            }
+          }
         } catch (error) {
           if (!noteOutcomeUnknown) await removeAnkiMedia(anki, stored);
           throw error;
         }
-        sendResponse(stored.length ? {success: true, media: stored.length} : {success: true});
+        sendResponse({
+          success: true,
+          ...(noteUpdated ? {updated: true} : {}),
+          ...(stored.length ? {media: stored.length} : {})
+        });
       } catch (error) { sendResponse({success: false, error: error.message}); }
     })();
     return true;
