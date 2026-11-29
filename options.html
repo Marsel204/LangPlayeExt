@@ -16,10 +16,12 @@
         <span>LinguaPlay<small>Japanese on YouTube</small></span>
       </a>
       <nav class="settings-nav" aria-label="Settings sections">
+        <a class="nav-link" href="#account-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></svg>Account &amp; sync</a>
         <a class="nav-link" href="#ai-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>AI tutor</a>
         <a class="nav-link" href="#reading-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h6a3 3 0 0 1 3 3v12a3 3 0 0 0-3-3H4Zm16 0h-4a3 3 0 0 0-3 2m7-2v12h-4a3 3 0 0 0-3 2"/></svg>Reading</a>
         <a class="nav-link" href="#flashcard-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7" width="15" height="13" rx="2"/><path d="M16 7V4a1 1 0 0 0-1-1H3v13h2m4-4h7m-7 4h4"/></svg>Flashcards</a>
         <a class="nav-link" href="#progress-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 16v-5m5 5V7m5 9v-3"/></svg>Progress</a>
+        <a class="nav-link" href="#history-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Recent study</a>
         <a class="nav-link" href="#setup-guide" id="nav-setup-guide"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2m0 3h.01"/></svg>Setup guide</a>
       </nav>
       <div class="sidebar-bottom">
@@ -45,6 +47,49 @@
           <p class="preview-translation">Learn Japanese with the videos you love.</p>
         </div>
       </header>
+
+      <section class="settings-section" id="account-settings" aria-labelledby="account-heading">
+        <div class="section-heading">
+          <h2 id="account-heading">Account &amp; sync</h2>
+          <p>Keep your learning collection with you on another device.</p>
+        </div>
+        <div class="section-content">
+          <p class="help-text">Sign-in is optional. Flashcards, vocabulary, grammar progress, and recent study sync to your account. Videos, API keys, and device connections stay on this device.</p>
+          <p id="cloud-status" class="connection-status" role="status" aria-live="polite">Checking account…</p>
+          <div id="cloud-sign-in" hidden>
+            <form id="cloud-email-form" class="cloud-form">
+              <div class="field">
+                <label for="cloud-email">Email address</label>
+                <div class="field-row">
+                  <input id="cloud-email" type="email" autocomplete="email" required maxlength="254" placeholder="you@example.com" aria-describedby="cloud-email-help">
+                  <button id="cloud-send-code" type="submit" class="btn-secondary">Email a sign-in code</button>
+                </div>
+                <p id="cloud-email-help" class="help-text">The same email opens the same library on each device. Your first sign-in merges this device’s existing collection.</p>
+              </div>
+            </form>
+            <form id="cloud-code-form" class="cloud-form" hidden>
+              <div class="field">
+                <label for="cloud-code">Code from your email</label>
+                <div class="field-row">
+                  <input id="cloud-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,10}" minlength="6" maxlength="10" required aria-describedby="cloud-code-help">
+                  <button id="cloud-verify" type="submit" class="btn-secondary">Sign in &amp; sync</button>
+                </div>
+                <p id="cloud-code-help" class="help-text">Enter the code sent to your email address. Request another code above if it expires.</p>
+              </div>
+            </form>
+            <p class="help-text">After sign-out, your collection stays on this device. Signing in to a different account opens a separate library.</p>
+          </div>
+          <div id="cloud-signed-in" hidden>
+            <p id="cloud-account-email" class="cloud-account-email"></p>
+            <div class="cloud-actions">
+              <button id="cloud-sync-now" type="button" class="btn-secondary">Sync now</button>
+              <button id="cloud-sign-out" type="button" class="btn-secondary">Sign out</button>
+            </div>
+            <p class="help-text">Changes sync automatically while connected. You can keep studying offline. Signing out keeps this device’s copy.</p>
+          </div>
+          <p id="cloud-not-configured" class="help-text" hidden>Accounts are not configured for this build yet. You can keep using LinguaPlay offline. <a href="docs/supabase-setup.md" target="_blank" rel="noopener">Account setup for the extension owner</a></p>
+        </div>
+      </section>
 
       <section class="settings-section" id="ai-settings" aria-labelledby="ai-heading">
         <div class="section-heading">
@@ -321,6 +366,19 @@
         </div>
       </section>
 
+      <section class="settings-section" id="history-settings" aria-labelledby="history-heading">
+        <div class="section-heading">
+          <h2 id="history-heading">Recent study</h2>
+          <p>Return to the videos and sentences you studied.</p>
+        </div>
+        <div class="section-content">
+          <p class="help-text">A video appears here when you select a subtitle word. The latest sentence and playback position are kept for up to 200 videos. YouTube links open near that position.</p>
+          <p id="history-status" class="help-text" role="status" aria-live="polite">No study history yet. Select a subtitle word in a video to start.</p>
+          <ol id="study-history" class="study-history"></ol>
+          <button id="clear-study-history" type="button" class="btn-text danger" hidden>Clear recent study</button>
+        </div>
+      </section>
+
     <details class="setup-guide" id="setup-guide">
       <summary>
         <h2 class="setup-guide-title">Settings setup guide
@@ -379,5 +437,6 @@
   <script src="options.js"></script>
   <script src="js/progress-dashboard.js"></script>
   <script src="js/router-startup.js"></script>
+  <script src="js/account-settings.js"></script>
 </body>
 </html>

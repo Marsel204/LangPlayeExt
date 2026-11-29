@@ -2630,6 +2630,13 @@ Respond in JSON only:
     drawerStatusChoice = null;
     updateWordStatusControls();
     drawerContextSentence = (sentenceContext || token.surface || '').trim();
+    // Save only deliberate study interactions, rather than general browsing.
+    try {
+      chrome.runtime.sendMessage({action: 'RECORD_STUDY_HISTORY', title: document.title || '',
+        word: drawerStatusWord, sentence: drawerContextSentence,
+        position: Number.isFinite(activeVideoEl?.currentTime) ? activeVideoEl.currentTime : 0}, () => { void chrome.runtime.lastError; });
+    } catch { /* History failure must not interrupt studying. */ }
+
     const cueIndex = subtitleTimeline[currentSubIndex]?.text === drawerContextSentence
       ? currentSubIndex : subtitleTimeline.findIndex(cue => cue.text === drawerContextSentence);
     drawerContextCue = cueIndex >= 0 ? {start: subtitleTimeline[cueIndex].start, end: subtitleTimeline[cueIndex].end} : null;

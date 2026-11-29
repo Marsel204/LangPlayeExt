@@ -169,6 +169,19 @@ Saving or testing a remote 9Router, parser/server, or AnkiConnect endpoint may a
 
 You can also start with the offline collection and export your cards later.
 
+## Optional accounts and sync
+
+Open **Settings → Account & sync** to sign in with an email code and share
+text flashcards, vocabulary statuses, grammar progress, and recent study across
+devices. Offline saving remains available without signing in. **Recent study**
+keeps the latest sentence and position for videos where you select a subtitle
+word; it is separate from your general viewing history.
+
+Accounts require the extension owner to configure a Supabase project first.
+Follow the [Supabase setup guide](docs/supabase-setup.md) for the migration,
+public project configuration, email templates, privacy behavior, and tests.
+Videos, media, API keys, and device connections are excluded from sync.
+
 ## Troubleshooting
 
 | Problem | What to try |
