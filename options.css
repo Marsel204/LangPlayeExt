@@ -86,7 +86,9 @@ button:disabled { cursor: wait; opacity: .65; }
 .nav-link { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 7px; color: var(--rail-muted); text-decoration: none; font-weight: 500; }
 .nav-link:hover { background: var(--rail-active); color: var(--rail-text); }
 .sidebar :focus-visible { outline-color: var(--rail-accent); }
-body:not(:has(.settings-section:target, #setup-guide:target)) .nav-link[href='#ai-settings'],
+body:not(:has(.settings-section:target, #setup-guide:target)) .nav-link[href='#account-settings'],
+body:has(#account-settings:target) .nav-link[href='#account-settings'],
+body:has(#history-settings:target) .nav-link[href='#history-settings'],
 body:has(#ai-settings:target) .nav-link[href='#ai-settings'],
 body:has(#reading-settings:target) .nav-link[href='#reading-settings'],
 body:has(#flashcard-settings:target) .nav-link[href='#flashcard-settings'],
@@ -129,7 +131,7 @@ h2 { font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -.02em
 .connection-fields > .field + .field { margin-top: 0; }
 .connection-fields + .field { margin-top: 22px; }
 label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 550; }
-input[type='text'], input[type='password'], input[type='search'], input[type='number'], select { width: 100%; min-width: 0; height: 42px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--field); color: var(--text); caret-color: var(--accent); transition: border-color .16s ease; }
+input[type='text'], input[type='email'], input[type='password'], input[type='search'], input[type='number'], select { width: 100%; min-width: 0; height: 42px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--field); color: var(--text); caret-color: var(--accent); transition: border-color .16s ease; }
 input::placeholder { color: var(--muted); opacity: 1; }
 input:hover, select:hover { border-color: var(--muted); }
 input:focus, select:focus { border-color: var(--accent); }
@@ -312,3 +314,14 @@ h3 { font-size: 15px; font-weight: 550; }
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+/* Account actions use the existing ruled Settings groups and system colors. */
+.cloud-form { margin: 20px 0 0; }
+.cloud-account-email { font-weight: 550; overflow-wrap: anywhere; }
+#cloud-status[data-state='success'] { color: var(--status-success); }
+#cloud-status[data-state='error'] { color: var(--status-error); }
+#cloud-status[data-state='busy'] { color: var(--status-busy); }
+.cloud-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+.study-history { list-style: none; margin: 20px 0; padding: 0; }
+.study-history li { padding: 16px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.study-history li a { font-weight: 550; }
+.study-history li p { margin: 8px 0 0; }

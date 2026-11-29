@@ -1,0 +1,11 @@
+{
+  "name": "linguaplay-extension-checks",
+  "private": true,
+  "scripts": {
+    "test:cloud": "node --test tests/test_cloud_sync.js tests/test_cloud_rls.mjs",
+    "test:cloud-browser": "node tests/browser_cloud_sync.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1"
+  }
+}

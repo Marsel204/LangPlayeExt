@@ -1,0 +1,29 @@
+name: Extension checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci --ignore-scripts
+      - run: node --test tests/test_*.js
+      - run: node --test tests/test_cloud_rls.mjs
+      - run: node run_tests.js
+      - run: python3 tests/test_native_host.py
+      - run: python3 tests/test_router_autostart.py
+      - name: Verify generated content bundle
+        run: |
+          python3 -I build_content_js.py
+          git diff --exit-code -- content.js

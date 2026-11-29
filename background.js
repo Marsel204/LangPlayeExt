@@ -141,9 +141,13 @@ function normalizeTrackedWord(word) {
 function isValidGrammarPatternId(id) {
   return typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) && !forbiddenObjectKeys.has(id);
 }
+function boundedStudyText(value, limit) {
+  const clean = value.replace(/\0/g, '').toWellFormed().slice(0, limit);
+  return clean.replace(/[\uD800-\uDBFF]$/, '');
+}
 function cleanGrammarExample(value) {
   if (typeof value !== 'string') return '';
-  return value.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+  return boundedStudyText(value.replace(/[\r\n]+/g, ' ').trim(), 200);
 }
 function validateStoredWordStatus(stored) {
   if (stored === undefined) return {};
@@ -432,6 +436,26 @@ async function saveOwnedCard(card) {
     await localStorageCall('set', {linguaplay_cards: cards});
   }
   return {success: true, count: cards.length};
+}
+
+async function recordOwnedStudyHistory(request, sender) {
+  const source = new URL(sender.frameId === 0 && sender.tab?.url ? sender.tab.url : sender.url);
+  if (source.protocol !== 'https:' || !videoSiteHosts.some(host => source.hostname === host || source.hostname.endsWith('.' + host))) throw new Error('Invalid study page');
+  const url = new URL(source.origin + source.pathname);
+  if (/(^|\.)youtube\.com$/.test(source.hostname)) {
+    const videoId = source.searchParams.get('v');
+    if (!videoId || !/^[a-zA-Z0-9_-]{1,64}$/.test(videoId)) throw new Error('Invalid study video');
+    url.searchParams.set('v', videoId);
+  }
+  if (url.href.length > 1024 || typeof request.title !== 'string' || typeof request.word !== 'string' ||
+      typeof request.sentence !== 'string' || !Number.isFinite(request.position) || request.position < 0 || request.position > 604800) throw new Error('Invalid study history');
+  const record = {url: url.href, title: boundedStudyText(request.title,300), word: boundedStudyText(request.word,64),
+    sentence: boundedStudyText(request.sentence,4000), position: request.position, lastStudied: Date.now()};
+  const stored = await localStorageCall('get', ['linguaplay_study_history']);
+  if (stored.linguaplay_study_history !== undefined && !Array.isArray(stored.linguaplay_study_history)) throw new Error('Stored study history is invalid');
+  const history = [record, ...(stored.linguaplay_study_history || []).filter(item => item.url !== record.url)].slice(0,200);
+  await localStorageCall('set', {linguaplay_study_history: history});
+  return {success: true};
 }
 function validateCacheId(vid) {
   if (typeof vid !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(vid)) throw new Error('Invalid video cache id');
@@ -944,6 +968,15 @@ async function removeAnkiMedia(anki, names) {
 
 // Innertube Android VR Caption Extraction Bridge in Background
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === 'RECORD_STUDY_HISTORY' || request.action === 'CLEAR_STUDY_HISTORY') {
+    const allowed = request.action === 'CLEAR_STUDY_HISTORY' ? isOptionsExtensionSender(sender) : isTrustedExtensionSender(sender);
+    if (!allowed) { sendResponse({success: false, error: 'Untrusted history request'}); return false; }
+    enqueueStorage(() => request.action === 'CLEAR_STUDY_HISTORY'
+      ? localStorageCall('set', {linguaplay_study_history: []}).then(() => ({success: true}))
+      : recordOwnedStudyHistory(request, sender))
+      .then(sendResponse, error => sendResponse({success: false, error: error.message}));
+    return true;
+  }
   const startupActions = {GET_9ROUTER_STARTUP: 'router_startup_status', ENABLE_9ROUTER_STARTUP: 'enable_router_startup', DISABLE_9ROUTER_STARTUP: 'disable_router_startup'};
   if (Object.prototype.hasOwnProperty.call(startupActions, request.action)) {
     if (!isTrustedExtensionSender(sender) || !sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/options.html`) || Object.keys(request).length !== 1) {
@@ -1377,3 +1410,18 @@ async function fetchKugouLyrics(keyword, duration = 0) {
     return false;
   }
 });
+
+// Classic MV3 workers support bundled importScripts without remote code or eval.
+// Unit fixtures that execute background.js alone have no importScripts API.
+if (typeof importScripts === 'function') {
+  importScripts('js/supabase-config.js', 'js/cloud-sync.js');
+  LinguaPlayCloud.install({
+    config: globalThis.LINGUAPLAY_SUPABASE,
+    isOptions: isOptionsExtensionSender,
+    storage: {
+      exclusive: enqueueStorage,
+      get: keys => localStorageCall('get', keys),
+      set: values => localStorageCall('set', values)
+    }
+  });
+}
