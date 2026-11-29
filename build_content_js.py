@@ -622,6 +622,8 @@ content_code = r"""/**
   let autoPausedIndex = -1;
   let readingMode = 'furigana';
   let currentVideoId = null;
+  let videoAudioState = { videoId: '', status: 'unknown', lang: '', source: '' };
+  let lastInnertubeCheckedVideoId = '';
   let lyricsFetchAttemptedVid = null;
   let isFetchingLyrics = false;
   let lastAiData = null;
@@ -1194,32 +1196,265 @@ content_code = r"""/**
     return /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/.test(text);
   }
 
+  function hasJapaneseKana(text) {
+    if (!text || typeof text !== 'string') return false;
+    return /[\u3041-\u3096\u30A1-\u30FA]/.test(text);
+  }
+
+  function cuesContainJapanese(cues) {
+    if (!Array.isArray(cues) || cues.length === 0) return false;
+    let anyJapanese = false;
+    let anyKana = false;
+    let hanziCount = 0;
+    for (const cue of cues) {
+      const text = cue?.text || '';
+      if (!anyJapanese && hasJapaneseCharacters(text)) anyJapanese = true;
+      if (!anyKana && hasJapaneseKana(text)) anyKana = true;
+      if (!anyKana && hanziCount < 8) {
+        const matches = text.match(/[\u4E00-\u9FAF]/g);
+        if (matches) hanziCount += matches.length;
+      }
+    }
+    if (!anyJapanese) return false;
+    // Multi-cue tracks with substantial Hanzi and zero Hiragana/Katakana are Chinese, not Japanese.
+    if (!anyKana && cues.length >= 3 && hanziCount >= 8) return false;
+    return true;
+  }
+
+  function normalizeLangCode(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const cleaned = raw.trim().toLowerCase().replace(/^(?:a\.|\.)/, '').replace(/\..*$/, '').replace(/_/g, '-');
+    if (!cleaned || ['default', 'und', 'zxx', 'mul', 'unknown', 'auto'].includes(cleaned)) return '';
+    return /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(cleaned) ? cleaned : '';
+  }
+
+  function isJapaneseLangCode(raw) {
+    const code = normalizeLangCode(raw);
+    return code === 'ja' || code.startsWith('ja-');
+  }
+
+  function isAsrTrack(t) {
+    if (!t || typeof t !== 'object') return false;
+    if (t.kind === 'asr') return true;
+    const vss = String(t.vssId || t.vss_id || '').trim().toLowerCase();
+    return vss.startsWith('a.');
+  }
+
+  function getTrackNameText(t) {
+    if (!t || typeof t !== 'object') return '';
+    return String(
+      (t.name?.runs?.[0]?.text) ||
+      (t.name?.simpleText) ||
+      t.displayName ||
+      t.languageName ||
+      (typeof t.name === 'string' ? t.name : '')
+    ).trim();
+  }
+
+  function isJapaneseTrack(t) {
+    if (!t || typeof t !== 'object') return false;
+    if (t.translationLanguage || t.isTranslation) return false;
+    const vss = String(t.vssId || t.vss_id || '').trim().toLowerCase();
+    if (vss.startsWith('t.')) return false;
+    const name = getTrackNameText(t).toLowerCase();
+    if (/>>|->|→/.test(name)) return false;
+    const rawCode = String(t.languageCode || t.lang || '').trim().toLowerCase();
+    if (rawCode) return isJapaneseLangCode(rawCode);
+    if (vss) return /^(?:a\.)?\.?ja(?:$|[-_.])/.test(vss);
+    if (!name) return false;
+    return name.includes('japan') || name.includes('jepang') || name.includes('日本語') || name.includes('にほんご');
+  }
+
+  function extractLangFromAudioTrack(track) {
+    if (!track || typeof track !== 'object') return '';
+    const checkObj = (obj) => {
+      if (!obj || typeof obj !== 'object') return '';
+      for (const field of [obj.audioTrackId, obj.id, obj.languageCode, obj.lang]) {
+        const code = normalizeLangCode(field);
+        if (code) return code;
+      }
+      const label = String(obj.displayName || obj.name || '').trim().toLowerCase();
+      if (label && label !== 'default' && !/^track\s*\d*$/i.test(label)) {
+        if (/\b(?:japanese|jepang)\b|日本語|にほんご/.test(label)) return 'ja';
+        if (/\b(?:english|spanish|french|german|korean|chinese|mandarin|cantonese|indonesian|hindi|arabic|russian|portuguese|italian|vietnamese|thai|turkish|polish|dutch|filipino|tagalog|malay|bengali|bangla|tamil|telugu|urdu|persian|ukrainian|czech|swedish|norwegian|danish|finnish|greek|hebrew|romanian|hungarian)\b|英語|韓国語|中国語|スペイン語|フランス語|ドイツ語|インドネシア語|ヒンディー語|ロシア語|ポルトガル語/.test(label)) {
+          return 'non-ja';
+        }
+      }
+      return '';
+    };
+    const direct = checkObj(track);
+    if (direct) return direct;
+    const keys = Object.keys(track);
+    for (let i = 0; i < Math.min(keys.length, 16); i++) {
+      const val = track[keys[i]];
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const nested = checkObj(val);
+        if (nested) return nested;
+      }
+    }
+    return '';
+  }
+
+  function detectAudioLanguageFromData({ activeAudioTrack, playerResponse, captionTracks } = {}) {
+    const activeLang = extractLangFromAudioTrack(activeAudioTrack);
+    if (activeLang) {
+      return {
+        status: isJapaneseLangCode(activeLang) ? 'ja' : 'non-ja',
+        lang: activeLang,
+        source: 'player-audio-track',
+      };
+    }
+
+    const renderer = playerResponse?.captions?.playerCaptionsTracklistRenderer;
+    if (renderer && Array.isArray(renderer.audioTracks) && Number.isInteger(renderer.defaultAudioTrackIndex)) {
+      const defAudio = renderer.audioTracks[renderer.defaultAudioTrackIndex];
+      const defLang = normalizeLangCode(defAudio?.audioTrackId);
+      if (defLang) {
+        return {
+          status: isJapaneseLangCode(defLang) ? 'ja' : 'non-ja',
+          lang: defLang,
+          source: 'caption-audio-tracks',
+        };
+      }
+    }
+
+    const adaptiveFormats = playerResponse?.streamingData?.adaptiveFormats;
+    if (Array.isArray(adaptiveFormats)) {
+      const defaultAudio = adaptiveFormats.find(f => f?.audioTrack?.audioIsDefault === true);
+      const streamLang = extractLangFromAudioTrack(defaultAudio?.audioTrack);
+      if (streamLang) {
+        return {
+          status: isJapaneseLangCode(streamLang) ? 'ja' : 'non-ja',
+          lang: streamLang,
+          source: 'streaming-audio-track',
+        };
+      }
+    }
+
+    const tracks = Array.isArray(captionTracks) && captionTracks.length
+      ? captionTracks
+      : (Array.isArray(renderer?.captionTracks) ? renderer.captionTracks : []);
+    const asrTracks = tracks.filter(isAsrTrack);
+    if (asrTracks.length > 0) {
+      if (asrTracks.some(isJapaneseTrack)) {
+        return { status: 'ja', lang: 'ja', source: 'asr-track' };
+      }
+      for (const t of asrTracks) {
+        const code = normalizeLangCode(t.languageCode || t.lang || t.vssId || t.vss_id);
+        if (code) {
+          return { status: 'non-ja', lang: code, source: 'asr-track' };
+        }
+      }
+      return { status: 'non-ja', lang: 'non-ja', source: 'asr-track' };
+    }
+
+    return { status: 'unknown', lang: '', source: '' };
+  }
+
+  function audioSourcePriority(source) {
+    if (source === 'player-audio-track') return 4;
+    if (source === 'caption-audio-tracks') return 3;
+    if (source === 'streaming-audio-track') return 2;
+    if (source === 'asr-track') return 1;
+    return 0;
+  }
+
+  function isNonJapaneseAudio(videoId = currentVideoId) {
+    return Boolean(videoId && videoAudioState.videoId === videoId && videoAudioState.status === 'non-ja');
+  }
+
+  function shareExternalAudioStateWithBridge(state) {
+    if (!isYouTubePage() || !state || !state.videoId || state.status === 'unknown') return;
+    try {
+      window.dispatchEvent(new CustomEvent('LINGUAPLAY_SET_EXTERNAL_AUDIO_STATE', {
+        detail: {
+          videoId: state.videoId,
+          status: state.status,
+          lang: state.lang,
+          source: state.source,
+        }
+      }));
+    } catch (e) {}
+  }
+
+  function updateVideoAudioState(next, explicitVideoId = '', { fromBridge = false } = {}) {
+    const targetVideoId = explicitVideoId || next?.videoId || currentVideoId || getVideoIdentity() || '';
+    const existingStatus = targetVideoId && videoAudioState.videoId === targetVideoId ? videoAudioState.status : 'unknown';
+    if (!next || typeof next !== 'object') return existingStatus;
+    const status = next.status;
+    if (!['ja', 'non-ja', 'unknown'].includes(status)) return existingStatus;
+    if (!targetVideoId) return existingStatus;
+    if (currentVideoId && targetVideoId !== currentVideoId) return existingStatus;
+
+    const prevStatus = existingStatus;
+    const isAuthoritative = next.source === 'player-audio-track';
+    const currentSource = videoAudioState.videoId === targetVideoId ? videoAudioState.source : '';
+    if (!isAuthoritative && prevStatus !== 'unknown') {
+      if (status === 'unknown') return prevStatus;
+      if (audioSourcePriority(next.source) < audioSourcePriority(currentSource)) return prevStatus;
+    }
+
+    videoAudioState = {
+      videoId: targetVideoId,
+      status,
+      lang: String(next.lang || ''),
+      source: String(next.source || ''),
+    };
+
+    if (!fromBridge && status !== 'unknown') {
+      shareExternalAudioStateWithBridge(videoAudioState);
+    }
+
+    if (!currentVideoId || targetVideoId !== currentVideoId) return videoAudioState.status;
+    if (watchMode !== 'auto') return videoAudioState.status;
+
+    if (status === 'non-ja') {
+      lyricsFetchAttemptedVid = targetVideoId;
+      if (subtitleTimeline.length > 0 && (!acquisition || acquisition.rank < 3) && ['captions', 'lyrics'].includes(subtitleSourceKind)) {
+        if (acquisition && acquisition.rank < 3) acquisition.rank = 0;
+        installSubtitleTimeline([], { source: 'reset' });
+        if (playerUI?.subStatusBadge) playerUI.subStatusBadge.textContent = 'Subtitles';
+      } else if (subtitleTimeline.length === 0) {
+        if (activeLiveSentence || renderedSentence) {
+          activeLiveSentence = '';
+          renderSentenceTokens('');
+        }
+        if ((!acquisition || acquisition.rank < 3) && playerUI?.subStatusBadge) {
+          playerUI.subStatusBadge.textContent = 'Subtitles';
+        }
+      }
+    } else if (prevStatus === 'non-ja' && status === 'ja' && subtitleTimeline.length === 0 && (!acquisition || acquisition.rank < 3)) {
+      if (acquisition) {
+        if (acquisition.rank < 3) acquisition.rank = 0;
+        acquisition.started = false;
+        acquisition.captionsSettled = false;
+      }
+      lyricsFetchAttemptedVid = null;
+      void checkAndInitVideo();
+    }
+    return videoAudioState.status;
+  }
+
+  function queryBridgeAudioState() {
+    if (!isAppEnabled || !isYouTubePage()) return;
+    try {
+      window.dispatchEvent(new CustomEvent('LINGUAPLAY_QUERY_AUDIO_STATE', { detail: {} }));
+    } catch (e) {}
+  }
+
+  try {
+    window.addEventListener('LINGUAPLAY_AUDIO_STATE', (e) => {
+      if (!e?.detail) return;
+      updateVideoAudioState(e.detail, e.detail.videoId || '', { fromBridge: true });
+    });
+  } catch (e) {}
+
   // ── Multi-Track Japanese Discovery & Prioritization ──
   function findJapaneseCaptionTrack(tracks) {
     if (!tracks || !Array.isArray(tracks) || tracks.length === 0) return null;
 
-    function isJapaneseTrack(t) {
-      if (!t) return false;
-      const code = (t.languageCode || t.lang || '').toLowerCase();
-      if (code.startsWith('ja')) return true;
-      const vss = (t.vssId || t.vss_id || '').toLowerCase();
-      if (vss === '.ja' || vss === 'a.ja' || vss.endsWith('.ja') || vss.includes('ja')) return true;
-      const name = (
-        (t.name?.runs?.[0]?.text) ||
-        (t.name?.simpleText) ||
-        t.displayName ||
-        t.languageName ||
-        (typeof t.name === 'string' ? t.name : '')
-      ).toLowerCase();
-      return name.includes('japan') || name.includes('jepang') || name.includes('日本語') || name.includes('にほんご');
-    }
-
     // 1. Priority 1: Human-curated Japanese track (not ASR)
-    const manualJa = tracks.find(t => {
-      if (!isJapaneseTrack(t)) return false;
-      const isAsr = t.kind === 'asr' || (t.vssId && t.vssId.startsWith('a.')) || (t.vss_id && t.vss_id.startsWith('a.'));
-      return !isAsr;
-    });
+    const manualJa = tracks.find(t => isJapaneseTrack(t) && !isAsrTrack(t));
     if (manualJa) return manualJa;
 
     // 2. Priority 2: Auto-generated Japanese track (ASR)
@@ -1260,6 +1495,62 @@ content_code = r"""/**
     }) : [];
   }
 
+  function extractAudioStateFromText(text, expectedVideoId) {
+    if (!text || typeof text !== 'string') return { status: 'unknown', lang: '', source: '' };
+    const hasCaptions = text.includes('"captionTracks"');
+    const hasAudioTracks = text.includes('"audioTracks"');
+    const hasAdaptive = text.includes('"adaptiveFormats"');
+    if (!hasCaptions && !hasAudioTracks && !hasAdaptive) return { status: 'unknown', lang: '', source: '' };
+
+    const tracks = hasCaptions ? captionTracksForVideo(extractJsonArrayAfterKey(text, '"captionTracks"'), expectedVideoId) : [];
+    const matchesVideoId = !expectedVideoId || tracks.length > 0 || text.includes(`"videoId":"${expectedVideoId}"`) || text.includes(`"videoId": "${expectedVideoId}"`);
+    if (!matchesVideoId) return { status: 'unknown', lang: '', source: '' };
+
+    const audioTracks = hasAudioTracks ? extractJsonArrayAfterKey(text, '"audioTracks"') : null;
+    const defMatch = hasAudioTracks ? text.match(/"defaultAudioTrackIndex"\s*:\s*(\d+)/) : null;
+    const defaultAudioTrackIndex = defMatch ? Number(defMatch[1]) : undefined;
+    const initial = detectAudioLanguageFromData({
+      playerResponse: {
+        captions: {
+          playerCaptionsTracklistRenderer: {
+            audioTracks,
+            defaultAudioTrackIndex,
+            captionTracks: tracks,
+          }
+        }
+      },
+      captionTracks: tracks,
+    });
+    if (initial.status !== 'unknown' || !hasAdaptive) return initial;
+
+    const adaptiveFormats = extractJsonArrayAfterKey(text, '"adaptiveFormats"');
+    return detectAudioLanguageFromData({
+      playerResponse: {
+        streamingData: adaptiveFormats ? { adaptiveFormats } : undefined,
+      },
+      captionTracks: tracks,
+    });
+  }
+
+  function getOnPageAudioState(expectedVideoId) {
+    try {
+      for (const script of document.querySelectorAll('script')) {
+        const state = extractAudioStateFromText(script.textContent || '', expectedVideoId);
+        if (state.status !== 'unknown') return state;
+      }
+    } catch { /* Ignore malformed embedded scripts */ }
+    return { status: 'unknown', lang: '', source: '' };
+  }
+
+  function syncYouTubeAudioState(videoId) {
+    if (!isYouTubePage() || !videoId) return;
+    queryBridgeAudioState();
+    const onPageAudio = getOnPageAudioState(videoId);
+    if (onPageAudio.status !== 'unknown') {
+      updateVideoAudioState(onPageAudio, videoId);
+    }
+  }
+
   function getOnPageCaptionTracks(expectedVideoId) {
     try {
       for (const script of document.querySelectorAll('script')) {
@@ -1275,8 +1566,7 @@ content_code = r"""/**
     if (activeVideoEl && activeVideoEl.textTracks) {
       for (let i = 0; i < activeVideoEl.textTracks.length; i++) {
         const track = activeVideoEl.textTracks[i];
-        const lang = (track.language || '').toLowerCase();
-        if (lang.startsWith('ja')) {
+        if (isJapaneseLangCode(track.language || '')) {
           track.mode = 'showing';
         } else if (track.mode === 'showing') {
           track.mode = 'hidden';
@@ -1296,6 +1586,7 @@ content_code = r"""/**
   // ── In-Memory Player Track Discovery Bridge ──
   function inspectAndSwitchPlayerTracks() {
     if (!isAppEnabled) return;
+    if (watchMode === 'auto' && isNonJapaneseAudio(currentVideoId)) return;
     try {
       window.dispatchEvent(new CustomEvent('LINGUAPLAY_REQUEST_TRACK_SWITCH', {
         detail: { languageCode: 'ja' }
@@ -1304,72 +1595,98 @@ content_code = r"""/**
   }
 
   // ── Innertube Android VR Direct Caption Extractor (Zero PO-Token Required) ──
-  async function fetchInnertubeCaptions(videoId) {
+  async function fetchInnertubePlayerData(videoId) {
+    lastInnertubeCheckedVideoId = videoId;
+    let visitorData = '';
     try {
-      let visitorData = '';
-      try {
-        if (typeof window.ytcfg?.get === 'function') {
-          visitorData = window.ytcfg.get('VISITOR_DATA') || '';
-        }
-      } catch (e) {}
+      if (typeof window.ytcfg?.get === 'function') {
+        visitorData = window.ytcfg.get('VISITOR_DATA') || '';
+      }
+    } catch (e) {}
 
-      if (!visitorData) {
-        const scripts = document.querySelectorAll('script');
-        for (const s of scripts) {
-          const txt = s.textContent || '';
-          const m = txt.match(/"VISITOR_DATA":\s*"([^"]+)"/) || txt.match(/"visitorData":\s*"([^"]+)"/);
-          if (m) {
-            visitorData = m[1];
-            break;
-          }
+    if (!visitorData) {
+      const scripts = document.querySelectorAll('script');
+      for (const s of scripts) {
+        const txt = s.textContent || '';
+        const m = txt.match(/"VISITOR_DATA":\s*"([^"]+)"/) || txt.match(/"visitorData":\s*"([^"]+)"/);
+        if (m) {
+          visitorData = m[1];
+          break;
         }
       }
+    }
 
-      const headers = {
-        'Content-Type': 'application/json',
-        'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-        'X-YouTube-Client-Name': '28',
-        'X-YouTube-Client-Version': '1.65.10',
-        'Origin': 'https://www.youtube.com'
-      };
-      if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      'X-YouTube-Client-Name': '28',
+      'X-YouTube-Client-Version': '1.65.10',
+      'Origin': 'https://www.youtube.com'
+    };
+    if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
 
-      const payload = {
-        context: {
-          client: {
-            clientName: 'ANDROID_VR',
-            clientVersion: '1.65.10',
-            deviceMake: 'Oculus',
-            deviceModel: 'Quest 3',
-            androidSdkVersion: 32,
-            osName: 'Android',
-            osVersion: '12L',
-            hl: 'en',
-            timeZone: 'UTC',
-            utcOffsetMinutes: 0
-          }
-        },
-        videoId: videoId,
-        playbackContext: {
-          contentPlaybackContext: {
-            html5Preference: 'HTML5_PREF_WANTS',
-            signatureTimestamp: 20717
-          }
-        },
-        contentCheckOk: true,
-        racyCheckOk: true
-      };
+    const payload = {
+      context: {
+        client: {
+          clientName: 'ANDROID_VR',
+          clientVersion: '1.65.10',
+          deviceMake: 'Oculus',
+          deviceModel: 'Quest 3',
+          androidSdkVersion: 32,
+          osName: 'Android',
+          osVersion: '12L',
+          hl: 'en',
+          timeZone: 'UTC',
+          utcOffsetMinutes: 0
+        }
+      },
+      videoId: videoId,
+      playbackContext: {
+        contentPlaybackContext: {
+          html5Preference: 'HTML5_PREF_WANTS',
+          signatureTimestamp: 20717
+        }
+      },
+      contentCheckOk: true,
+      racyCheckOk: true
+    };
 
-      const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        headers: headers,
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(8000)
-      });
+    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) return null;
+    return res.json();
+  }
 
-      if (res.ok) {
-        const data = await res.json();
+  async function verifyUnknownAudioLanguage(videoId, owner) {
+    if (watchMode !== 'auto' || owner !== acquisition || !isYouTubePage() || !isAppEnabled) return;
+    const currentSource = videoAudioState.videoId === videoId ? videoAudioState.source : '';
+    if (audioSourcePriority(currentSource) >= 2) return;
+    if (lastInnertubeCheckedVideoId === videoId) return;
+    try {
+      const data = await fetchInnertubePlayerData(videoId);
+      if (owner !== acquisition || currentVideoId !== videoId || !data) return;
+      const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      const audio = detectAudioLanguageFromData({ playerResponse: data, captionTracks: tracks });
+      if (audio.status !== 'unknown') updateVideoAudioState(audio, videoId);
+    } catch (e) { /* Ignore metadata probe failures */ }
+  }
+
+  async function fetchInnertubeCaptions(videoId) {
+    try {
+      const data = await fetchInnertubePlayerData(videoId);
+      if (data) {
         const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+        const audio = detectAudioLanguageFromData({ playerResponse: data, captionTracks: tracks });
+        const resolvedStatus = audio.status !== 'unknown'
+          ? updateVideoAudioState(audio, videoId)
+          : (videoAudioState.videoId === videoId ? videoAudioState.status : 'unknown');
+        if (watchMode === 'auto' && resolvedStatus === 'non-ja') {
+          return [];
+        }
         if (Array.isArray(tracks) && tracks.length > 0) {
           const jaTrack = findJapaneseCaptionTrack(tracks);
           if (jaTrack && jaTrack.baseUrl) {
@@ -1379,7 +1696,7 @@ content_code = r"""/**
             if (subRes.ok) {
               const text = await subRes.text();
               const cues = parseVTT(text);
-              if (cues.length > 0) return cues;
+              if (cues.length > 0 && cuesContainJapanese(cues)) return cues;
             }
           }
         }
@@ -1392,27 +1709,36 @@ content_code = r"""/**
 
   // ── Caption Fetchers with Auto-Discovery & Auto-Switch ──
   async function fetchYouTubeCaptions(videoId) {
+    syncYouTubeAudioState(videoId);
+    if (watchMode === 'auto' && isNonJapaneseAudio(videoId)) return [];
+
     try {
       const res = await sendOwnedMessage('FETCH_BACKEND_CAPTIONS', {videoId}, {timeout: 3000, timeoutError: 'Caption backend did not respond', acknowledgementError: 'No caption acknowledgement'});
       if (res.success) {
         const cues = parseVTT(res.vtt);
-        const hasJp = cues.some(c => hasJapaneseCharacters(c.text));
-        if (cues.length > 0 && hasJp) return cues;
+        if (cues.length > 0 && cuesContainJapanese(cues)) return cues;
       }
     } catch (e) { /* ignore */ }
 
     // 1. Probe player in-memory tracklist directly
     inspectAndSwitchPlayerTracks();
+    if (watchMode === 'auto' && isNonJapaneseAudio(videoId)) return [];
 
     // 2. Direct Android VR Innertube Fetch (Bypasses PO-token and exp=xpe)
     const innertubeCues = await fetchInnertubeCaptions(videoId);
     if (innertubeCues && innertubeCues.length > 0) {
       return innertubeCues;
     }
+    if (watchMode === 'auto' && isNonJapaneseAudio(videoId)) return [];
 
     // 3. Check on-page script data first (fastest zero-latency path)
     const onPageTracks = getOnPageCaptionTracks(videoId);
     if (onPageTracks) {
+      const onPageAudio = detectAudioLanguageFromData({ captionTracks: onPageTracks });
+      const resolvedOnPage = onPageAudio.status !== 'unknown'
+        ? updateVideoAudioState(onPageAudio, videoId)
+        : (videoAudioState.videoId === videoId ? videoAudioState.status : 'unknown');
+      if (watchMode === 'auto' && resolvedOnPage === 'non-ja') return [];
       const jaTrack = findJapaneseCaptionTrack(onPageTracks);
       if (jaTrack) {
         switchYouTubePlayerCaptionTrack(jaTrack);
@@ -1425,7 +1751,7 @@ content_code = r"""/**
           if (vttRes.ok) {
             const vtt = await vttRes.text();
             const cues = parseVTT(vtt);
-            if (cues.length > 0) return cues;
+            if (cues.length > 0 && cuesContainJapanese(cues)) return cues;
           }
         } catch (e) { /* ignore */ }
       }
@@ -1436,6 +1762,11 @@ content_code = r"""/**
       const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=ja`, {signal: AbortSignal.timeout(8000)});
       if (pageRes.ok) {
         const html = await pageRes.text();
+        const htmlAudio = extractAudioStateFromText(html, videoId);
+        const resolvedHtml = htmlAudio.status !== 'unknown'
+          ? updateVideoAudioState(htmlAudio, videoId)
+          : (videoAudioState.videoId === videoId ? videoAudioState.status : 'unknown');
+        if (watchMode === 'auto' && resolvedHtml === 'non-ja') return [];
         const tracks = captionTracksForVideo(extractJsonArrayAfterKey(html, '"captionTracks"'), videoId);
         if (tracks.length) {
           const jaTrack = findJapaneseCaptionTrack(tracks);
@@ -1449,7 +1780,7 @@ content_code = r"""/**
             if (vttRes.ok) {
               const vtt = await vttRes.text();
               const cues = parseVTT(vtt);
-              if (cues.length > 0) return cues;
+              if (cues.length > 0 && cuesContainJapanese(cues)) return cues;
             }
           }
         }
@@ -1480,12 +1811,18 @@ content_code = r"""/**
     const cleaned = raw.replace(/```json|```/gi, '').trim();
     const extractFields = (obj) => {
       const data = obj?.data && typeof obj.data === 'object' ? obj.data : obj;
-      if (data && typeof data === 'object' && (data.trackName || data.artistName)) {
-        return {
-          trackName: String(data.trackName || '').trim(),
-          artistName: String(data.artistName || '').trim(),
-          animeName: String(data.animeName || '').trim()
-        };
+      if (data && typeof data === 'object') {
+        if (data.isJapaneseSong === false) {
+          return { isJapaneseSong: false, trackName: '', artistName: '', animeName: '' };
+        }
+        if (data.trackName || data.artistName) {
+          return {
+            isJapaneseSong: true,
+            trackName: String(data.trackName || '').trim(),
+            artistName: String(data.artistName || '').trim(),
+            animeName: String(data.animeName || '').trim()
+          };
+        }
       }
       return null;
     };
@@ -1507,17 +1844,22 @@ content_code = r"""/**
     if (!title || typeof title !== 'string') return null;
     try {
       const prompt = `You are Sensei, an expert in Japanese music, anime soundtracks, and J-pop.
-Given this YouTube music video title and channel:
+Given this YouTube video title and channel:
 Title: ${JSON.stringify(title)}
 Channel: ${JSON.stringify(channel || '')}
 
-Extract the song metadata:
-1. "trackName": The real Japanese song title (strip "OP", "ED", "Theme", "MV", "Full", parenthetical translations, etc.).
-2. "artistName": The actual performing music artist/singer (NOT the anime series name, anime studio, or YouTube reposter). If the song is an anime theme and the singer is not named in the title, use your knowledge of the official soundtrack release to provide the real artist name.
-3. "animeName": The anime series name if applicable, or empty string.
+First decide if this video is a Japanese song (J-pop, anime OP/ED, Japanese vocaloid/rock/ballad, etc.).
+If this video is NOT a Japanese song (for example, an English or non-Japanese song, tutorial, podcast, vlog, gaming, or non-music video), respond with:
+{"isJapaneseSong": false, "trackName": "", "artistName": "", "animeName": ""}
+
+Otherwise extract the song metadata:
+1. "isJapaneseSong": true
+2. "trackName": The real Japanese song title (strip "OP", "ED", "Theme", "MV", "Full", parenthetical translations, etc.).
+3. "artistName": The actual performing music artist/singer (NOT the anime series name, anime studio, or YouTube reposter). If the song is an anime theme and the singer is not named in the title, use your knowledge of the official soundtrack release to provide the real artist name.
+4. "animeName": The anime series name if applicable, or empty string.
 
 Respond in JSON only:
-{"trackName": "...", "artistName": "...", "animeName": "..."}`;
+{"isJapaneseSong": true, "trackName": "...", "artistName": "...", "animeName": "..."}`;
 
       const raw = await callSenseiLlmApi({ messages: [{ role: 'user', content: prompt }], isJson: true });
       const parsed = parseSongMetadataJson(raw);
@@ -1557,7 +1899,7 @@ Respond in JSON only:
       if (!isCurrent()) return null;
       if (response && response.success && response.syncedLyrics) {
         const cues = parseLRC(response.syncedLyrics);
-        if (cues && cues.length > 0) {
+        if (cues && cues.length > 0 && cuesContainJapanese(cues)) {
           return {
             cues,
             trackName: response.trackName || meta.trackName,
@@ -1570,12 +1912,12 @@ Respond in JSON only:
 
       // 2. Auto-fallback to Sensei AI if heuristic search found nothing
       const aiMeta = await identifySongWithSensei(title, channel);
-      if (aiMeta && !aiMeta.error && (aiMeta.trackName || aiMeta.artistName)) {
+      if (aiMeta && !aiMeta.error && aiMeta.isJapaneseSong !== false && (aiMeta.trackName || aiMeta.artistName)) {
         const aiQuery = [aiMeta.artistName, aiMeta.trackName].filter(Boolean).join(' ');
         response = await queryApi(aiMeta.trackName, aiMeta.artistName, aiQuery);
         if (response && response.success && response.syncedLyrics) {
           const cues = parseLRC(response.syncedLyrics);
-          if (cues && cues.length > 0) {
+          if (cues && cues.length > 0 && cuesContainJapanese(cues)) {
             return {
               cues,
               trackName: response.trackName || aiMeta.trackName,
@@ -2819,6 +3161,13 @@ Respond in JSON only:
     let lastCaptionContainer = null;
     const observer = new MutationObserver((records) => {
       if (!isAppEnabled) return;
+      if (isYouTubePage() && watchMode === 'auto' && isNonJapaneseAudio(currentVideoId)) {
+        if (subtitleTimeline.length === 0 && (activeLiveSentence || renderedSentence)) {
+          activeLiveSentence = '';
+          renderSentenceTokens('');
+        }
+        return;
+      }
       const captionContainer = isYouTubePage() ? document.querySelector('.ytp-caption-window-container') || document.querySelector('.caption-window') : document.querySelector('.player-timedtext');
       if (captionContainer) {
         lastCaptionContainer = captionContainer;
@@ -2856,6 +3205,15 @@ Respond in JSON only:
         const track = activeVideoEl.textTracks[i];
         track.oncuechange = () => {
           if (!isAppEnabled) return;
+          if (isYouTubePage() && watchMode === 'auto' && isNonJapaneseAudio(currentVideoId)) {
+            if (subtitleTimeline.length === 0 && (activeLiveSentence || renderedSentence)) {
+              activeLiveSentence = '';
+              renderSentenceTokens('');
+            }
+            return;
+          }
+          const trackLang = normalizeLangCode(track.language || '');
+          if (trackLang && !isJapaneseLangCode(trackLang)) return;
           staleLiveSentence = null;
           if (subtitleTimeline.length === 0) {
             if (track.activeCues && track.activeCues.length > 0) {
@@ -2899,14 +3257,19 @@ Respond in JSON only:
     }
 
     setPanelCollapsed(false);
-    if (isYouTubePage()) inspectAndSwitchPlayerTracks();
+    if (isYouTubePage()) {
+      syncYouTubeAudioState(currentVideoId || getVideoIdentity());
+      inspectAndSwitchPlayerTracks();
+    }
     // Playback may have advanced while off; do not restore the old cue.
     currentSubIndex = -1;
     onTimeUpdate();
     if (subtitleTimeline.length === 0) {
-      const segments = document.querySelectorAll('.ytp-caption-segment');
-      activeLiveSentence = Array.from(segments).map(segment => segment.textContent || '').join(' ').trim();
-      renderSentenceTokens(activeLiveSentence);
+      if (!(isYouTubePage() && watchMode === 'auto' && isNonJapaneseAudio(currentVideoId || getVideoIdentity()))) {
+        const segments = document.querySelectorAll('.ytp-caption-segment');
+        activeLiveSentence = Array.from(segments).map(segment => segment.textContent || '').join(' ').trim();
+        renderSentenceTokens(activeLiveSentence);
+      }
       // Retry initialization if the app was off when this video loaded.
       currentVideoId = '';
       checkAndInitVideo();
@@ -3607,12 +3970,14 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
 
       if (!sourceIsCurrent(sourceToken)) return;
 
-      if (!ai || ai.error || (!ai.trackName && !ai.artistName)) {
-        const errMsg = ai?.error
-          ? `⚠️ Sensei AI Notice: ${ai.error}`
-          : 'Sensei AI could not identify song. Please check extension settings.';
+      if (!ai || ai.error || ai.isJapaneseSong === false || (!ai.trackName && !ai.artistName)) {
+        const errMsg = ai?.isJapaneseSong === false
+          ? 'This video does not appear to be a Japanese song. You can still search manually above.'
+          : ai?.error
+            ? `⚠️ Sensei AI Notice: ${ai.error}`
+            : 'Sensei AI could not identify song. Please check extension settings.';
         const errBanner = `<div style="font-size:11px; color:#ef4444; margin-bottom:4px;">${escapeHtmlText(errMsg)}</div>`;
-        if (trackInp?.value?.trim() || artistInp?.value?.trim()) {
+        if (ai?.isJapaneseSong !== false && (trackInp?.value?.trim() || artistInp?.value?.trim())) {
           await runModalLyricsSearch(errBanner, sourceToken);
         } else {
           if (subtitleTimeline.length === 0 && statusBadge) {
@@ -4805,8 +5170,12 @@ Respond with ONLY valid JSON:
     if (loopCurrentLine || autoPauseLines) armLineBoundary(); else clearLineBoundary();
   }
 
-  function disposeWatchContext(leaving = false) {
+  function disposeWatchContext(leaving = false, nextVideoId = '') {
     if (currentVideoId) staleLiveSentence = Array.from(document.querySelectorAll('.ytp-caption-segment')).map(s => s.textContent || '').join(' ').trim();
+    if (leaving || !nextVideoId || videoAudioState.videoId !== nextVideoId) {
+      videoAudioState = { videoId: '', status: 'unknown', lang: '', source: '' };
+    }
+    lastInnertubeCheckedVideoId = '';
     acquisition = null;
     subtitlePanelState = null; subtitleSourceName = ''; subtitleSourceKind = ''; watchMode = 'auto'; selectedTokenElement = null;
     captionTranslationFailures.clear(); clearCaptionRetry();
@@ -4882,7 +5251,7 @@ Respond with ONLY valid JSON:
     if (!vid) { if (currentVideoId !== null) disposeWatchContext(true); return; }
     const changed = vid !== currentVideoId;
     if (changed) {
-      disposeWatchContext();
+      disposeWatchContext(false, vid);
       currentVideoId = vid;
       acquisition = {vid, gen: ++acquisitionSeq, captionsSettled: !isYouTubePage(), rank: 0, manualRequest: 0};
     }
@@ -4913,13 +5282,14 @@ Respond with ONLY valid JSON:
       if (!subtitleTimeline.length && owner.rank < 3 && playerUI?.subStatusBadge) playerUI.subStatusBadge.textContent = watchMode === 'song' ? 'Song lyrics' : watchMode === 'episode' ? 'Episode subtitles' : 'Subtitles';
       owner.modeReady = true;
       updateWatchModeControls();
+      if (isYouTubePage() && isAppEnabled) syncYouTubeAudioState(vid);
       const cacheToken = {owner, rank: 1};
       timingOffset = typeof res[`lp_offset_${vid}`] === 'number' ? res[`lp_offset_${vid}`] : 0;
       updateOffsetDisplay();
       const cached = res[`lp_lyrics_cache_${vid}`];
-      if (watchMode !== 'episode' && cached?.syncedLyrics && subtitleTimeline.length === 0) {
+      if (watchMode !== 'episode' && !(watchMode === 'auto' && isNonJapaneseAudio(vid)) && cached?.syncedLyrics && subtitleTimeline.length === 0) {
         const cues = parseLRC(cached.syncedLyrics);
-        if (cues.length && installSubtitleTimeline(cues, {source: 'cached', token: cacheToken})) {
+        if (cues.length && cuesContainJapanese(cues) && installSubtitleTimeline(cues, {source: 'cached', token: cacheToken})) {
           lyricsFetchAttemptedVid = vid;
           const badge = playerUI?.subStatusBadge;
           if (badge) badge.textContent = `🎵 ${cached.trackName || 'Lyrics'} (${cues.length})`;
@@ -4931,19 +5301,46 @@ Respond with ONLY valid JSON:
       if (watchMode === 'song') { owner.captionsSettled = true; }
       else {
         if (!isYouTubePage()) { if (playerUI?.subStatusBadge) playerUI.subStatusBadge.textContent = 'Subtitles'; return; }
-        inspectAndSwitchPlayerTracks();
+        if (watchMode === 'auto' && isNonJapaneseAudio(vid)) {
+          owner.captionsSettled = true;
+          lyricsFetchAttemptedVid = vid;
+          if (playerUI?.subStatusBadge && subtitleTimeline.length === 0) playerUI.subStatusBadge.textContent = 'Subtitles';
+          return;
+        }
         let cues = [];
         try { cues = await fetchYouTubeCaptions(vid); }
         finally { if (owner === acquisition) owner.captionsSettled = true; }
         if (owner !== acquisition) return;
+        if (watchMode === 'auto' && isNonJapaneseAudio(vid)) {
+          lyricsFetchAttemptedVid = vid;
+          if (playerUI?.subStatusBadge && subtitleTimeline.length === 0) playerUI.subStatusBadge.textContent = 'Subtitles';
+          return;
+        }
         if (cues.length && installSubtitleTimeline(cues, {source: 'captions', token: {owner, rank: 2}})) {
           lyricsFetchAttemptedVid = vid;
           if (playerUI?.subStatusBadge) playerUI.subStatusBadge.textContent = `Auto Sub (${cues.length})`;
-          ensureYouTubeCCEnabled(); updateLyricsModalStatus(); return;
+          const currentSource = videoAudioState.videoId === vid ? videoAudioState.source : '';
+          const needsAudioVerification = watchMode === 'auto' && audioSourcePriority(currentSource) < 2 && lastInnertubeCheckedVideoId !== vid;
+          if (needsAudioVerification) {
+            void verifyUnknownAudioLanguage(vid, owner).then(() => {
+              if (owner === acquisition && currentVideoId === vid && subtitleTimeline.length > 0 && !(watchMode === 'auto' && isNonJapaneseAudio(vid))) {
+                ensureYouTubeCCEnabled();
+              }
+            });
+          } else {
+            ensureYouTubeCCEnabled();
+          }
+          updateLyricsModalStatus();
+          return;
         }
       }
     }
     if ((!isYouTubePage() && watchMode !== 'song') || watchMode === 'episode' || !isAppEnabled || owner !== acquisition || !owner.captionsSettled || owner.rank >= 3) return;
+    if (watchMode === 'auto' && isNonJapaneseAudio(vid)) {
+      lyricsFetchAttemptedVid = vid;
+      if (playerUI?.subStatusBadge && subtitleTimeline.length === 0) playerUI.subStatusBadge.textContent = 'Subtitles';
+      return;
+    }
     if (subtitleTimeline.length === 0 && lyricsFetchAttemptedVid !== vid && !isFetchingLyrics) {
       const meta = getYouTubeVideoMetadata();
       if (!meta?.title || /^youtube$/i.test(meta.title)) return;
@@ -4952,8 +5349,18 @@ Respond with ONLY valid JSON:
       const statusBadge = playerUI?.subStatusBadge;
       if (statusBadge) statusBadge.textContent = '🎵 Searching lyrics...';
       try {
-        const lyricsInfo = await fetchLrclibLyrics(meta.title, meta.channel, activeVideoEl?.duration || 0, () => sourceIsCurrent(sourceToken) && owner.rank <= sourceToken.rank);
-        if (!sourceIsCurrent(sourceToken) || owner.rank > sourceToken.rank) return;
+        const lyricsInfo = await fetchLrclibLyrics(
+          meta.title,
+          meta.channel,
+          activeVideoEl?.duration || 0,
+          () => sourceIsCurrent(sourceToken) && owner.rank <= sourceToken.rank && !(watchMode === 'auto' && isNonJapaneseAudio(vid))
+        );
+        if (!sourceIsCurrent(sourceToken) || owner.rank > sourceToken.rank || (watchMode === 'auto' && isNonJapaneseAudio(vid))) {
+          if (owner === acquisition && owner.rank < 3 && subtitleTimeline.length === 0 && watchMode === 'auto' && isNonJapaneseAudio(vid) && statusBadge) {
+            statusBadge.textContent = 'Subtitles';
+          }
+          return;
+        }
         if (lyricsInfo?.cues?.length && installSubtitleTimeline(lyricsInfo.cues, {source: 'lyrics-auto', token: sourceToken})) {
           if (statusBadge) statusBadge.textContent = `🎵 ${lyricsInfo.trackName || 'Lyrics'} (${lyricsInfo.cues.length})`;
           if (isYouTubePage() && lyricsInfo.syncedLyrics) cacheLyrics(vid, {
@@ -4963,7 +5370,7 @@ Respond with ONLY valid JSON:
         } else if (statusBadge) statusBadge.textContent = '🎵 No lyrics (Click)';
       } catch (error) {
         console.warn('[LinguaPlay] Auto lyrics fetch failed:', error);
-        if (owner === acquisition && owner.rank <= 1 && statusBadge) statusBadge.textContent = '🎵 No lyrics (Click)';
+        if (owner === acquisition && owner.rank <= 1 && !(watchMode === 'auto' && isNonJapaneseAudio(vid)) && statusBadge) statusBadge.textContent = '🎵 No lyrics (Click)';
       } finally {
         if (owner === acquisition) { lyricsFetchAttemptedVid = vid; isFetchingLyrics = false; updateLyricsModalStatus(); }
       }
