@@ -1204,6 +1204,14 @@ function decodeKugouLrc(base64Content) {
     .replace(/&gt;/g, '>');
 }
 
+function hasJapaneseKana(text) {
+  if (typeof text !== 'string') return false;
+  const cueText = text
+    .replace(/^\s*\[[a-zA-Z]+:[^\]]*\]\s*$/gm, '')
+    .replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '');
+  return /[\u3041-\u3096\u30A1-\u30FA]/.test(cueText);
+}
+
 async function fetchKugouLyrics(keyword, duration = 0) {
   if (!keyword || typeof keyword !== 'string' || !keyword.trim()) return null;
   const cleanQ = keyword.trim();
@@ -1240,7 +1248,7 @@ async function fetchKugouLyrics(keyword, duration = 0) {
     if (!dlData || !dlData.content) return null;
 
     const lrcText = decodeKugouLrc(dlData.content);
-    if (!lrcText) return null;
+    if (!lrcText || !hasJapaneseKana(lrcText)) return null;
 
     return {
       provider: 'kugou',
@@ -1277,7 +1285,7 @@ async function fetchKugouLyrics(keyword, duration = 0) {
             });
             if (res.ok) {
               const data = await res.json();
-              if (data && data.syncedLyrics) return data;
+              if (data && (data.syncedLyrics || data.plainLyrics)) return data;
             }
             return null;
           };
@@ -1290,28 +1298,45 @@ async function fetchKugouLyrics(keyword, duration = 0) {
             if (!data) {
               data = await fetchExact(false);
             }
-            if (data && data.syncedLyrics) {
-              sendResponse({
-                success: true,
-                provider: 'lrclib',
-                trackName: data.trackName || trackName,
-                artistName: data.artistName || artistName,
-                syncedLyrics: data.syncedLyrics,
-                plainLyrics: data.plainLyrics
-              });
-              return;
+            if (data) {
+              if (data.syncedLyrics && hasJapaneseKana(data.syncedLyrics)) {
+                sendResponse({
+                  success: true,
+                  provider: 'lrclib',
+                  trackName: data.trackName || trackName,
+                  artistName: data.artistName || artistName,
+                  syncedLyrics: data.syncedLyrics,
+                  plainLyrics: data.plainLyrics
+                });
+                return;
+              }
+              const sample = data.syncedLyrics || data.plainLyrics || '';
+              if (sample && !hasJapaneseKana(sample)) {
+                // An exact track match without Japanese kana confirms this song is not Japanese.
+                sendResponse({ success: false, error: 'Matched lyrics are not in Japanese' });
+                return;
+              }
+              // Japanese plain-only exact match: keep searching for synced lyrics.
             }
           } catch (e) { /* fallback to search */ }
         }
 
         // 2. LRCLIB Search fallback (Composite query, then track-only fallback)
         const searchQ = (query || `${artistName || ''} ${trackName || ''}`).trim();
+        const normLabel = value => String(value || '').trim().toLowerCase();
         const pickCandidate = (list) => {
-          if (!Array.isArray(list) || list.length === 0) return null;
-          let candidate = list.find(item => item.syncedLyrics && /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/.test(item.syncedLyrics));
-          if (!candidate) candidate = list.find(item => item.syncedLyrics);
-          if (!candidate) candidate = list[0];
-          return candidate && (candidate.syncedLyrics || candidate.plainLyrics) ? candidate : null;
+          if (!Array.isArray(list) || list.length === 0) return { candidate: null, nonJapaneseExact: false };
+          const wantTrack = normLabel(trackName);
+          const wantArtist = normLabel(artistName);
+          const isExactMeta = item => wantTrack && normLabel(item?.trackName) === wantTrack && (!wantArtist || normLabel(item?.artistName) === wantArtist);
+          const exactJp = list.find(item => isExactMeta(item) && item.syncedLyrics && hasJapaneseKana(item.syncedLyrics));
+          if (exactJp) return { candidate: exactJp, nonJapaneseExact: false };
+          const hasAnyExactJp = list.some(item => isExactMeta(item) && hasJapaneseKana(item.syncedLyrics || item.plainLyrics));
+          if (!hasAnyExactJp && list.some(item => isExactMeta(item) && (item.syncedLyrics || item.plainLyrics) && !hasJapaneseKana(item.syncedLyrics || item.plainLyrics))) {
+            return { candidate: null, nonJapaneseExact: true };
+          }
+          const candidate = list.find(item => item.syncedLyrics && hasJapaneseKana(item.syncedLyrics)) || null;
+          return { candidate, nonJapaneseExact: false };
         };
 
         if (searchQ) {
@@ -1324,7 +1349,7 @@ async function fetchKugouLyrics(keyword, duration = 0) {
             });
             if (searchRes.ok) {
               const list = await searchRes.json();
-              const candidate = pickCandidate(list);
+              const { candidate, nonJapaneseExact } = pickCandidate(list);
               if (candidate) {
                 sendResponse({
                   success: true,
@@ -1334,6 +1359,10 @@ async function fetchKugouLyrics(keyword, duration = 0) {
                   syncedLyrics: candidate.syncedLyrics,
                   plainLyrics: candidate.plainLyrics
                 });
+                return;
+              }
+              if (nonJapaneseExact) {
+                sendResponse({ success: false, error: 'Matched lyrics are not in Japanese' });
                 return;
               }
             }
@@ -1352,7 +1381,7 @@ async function fetchKugouLyrics(keyword, duration = 0) {
             });
             if (trackRes.ok) {
               const list = await trackRes.json();
-              const candidate = pickCandidate(list);
+              const { candidate, nonJapaneseExact } = pickCandidate(list);
               if (candidate && candidate.syncedLyrics) {
                 sendResponse({
                   success: true,
@@ -1362,6 +1391,10 @@ async function fetchKugouLyrics(keyword, duration = 0) {
                   syncedLyrics: candidate.syncedLyrics,
                   plainLyrics: candidate.plainLyrics
                 });
+                return;
+              }
+              if (nonJapaneseExact) {
+                sendResponse({ success: false, error: 'Matched lyrics are not in Japanese' });
                 return;
               }
             }
