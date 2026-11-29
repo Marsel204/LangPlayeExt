@@ -55,7 +55,7 @@ const server = http.createServer((req, res) => {
     try { payload = JSON.parse(body); } catch {}
     // The parser shares this server; only AnkiConnect payloads have an action.
     if (payload?.action) anki.push(payload);
-    const result = payload?.action === 'storeMediaFile' ? payload.params.filename : payload?.action === 'addNote' ? 1700000000000 : null;
+    const result = payload?.action === 'storeMediaFile' ? payload.params.filename : payload?.action === 'findNotes' ? [] : payload?.action === 'addNote' ? 1700000000000 : null;
     res.writeHead(payload ? 200 : 404, {...cors, 'Content-Type': 'application/json'});
     res.end(JSON.stringify({result, error: result === null ? 'unsupported action' : null}));
   });
@@ -178,7 +178,7 @@ try {
   assert.equal(label, '✓ Added to Anki · stored locally');
 
   const actions = anki.map(payload => payload.action);
-  assert.deepEqual(actions, ['storeMediaFile', 'storeMediaFile', 'findNotes', 'addNote'], JSON.stringify(actions));
+  assert.deepEqual(actions, ['storeMediaFile', 'storeMediaFile', 'findNotes', 'findNotes', 'addNote'], JSON.stringify(actions));
   const [image, audio] = anki.slice(0, 2).map(payload => ({name: payload.params.filename, bytes: Buffer.from(payload.params.data, 'base64')}));
   assert.match(image.name, /^linguaplay-\d+-[a-z0-9]+\.jpg$/);
   assert.equal(image.bytes.subarray(0, 3).toString('hex'), 'ffd8ff', 'The screenshot is a JPEG');

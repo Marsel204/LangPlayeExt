@@ -135,6 +135,19 @@ function stripHtmlForAnkiCheck(html) {
     .trim();
 }
 
+function matchAnkiSearchTerm(note, rawTerm) {
+  // Mirror Anki's search lexer: unescaped `:` searches a named field, while `\:` searches literal text.
+  const fieldMatch = rawTerm.match(/^([^:\\]+):([\s\S]*)$/);
+  if (fieldMatch) {
+    const [, fieldName, val] = fieldMatch;
+    const field = Object.entries(note.fields).find(([k]) => k.toLowerCase() === fieldName.toLowerCase());
+    return field ? String(field[1]).includes(val.replace(/\\([:\\"])/g, '$1')) : false;
+  }
+  const literal = rawTerm.replace(/\\([:\\"])/g, '$1');
+  const haystack = `${note.fields.Front}\n${note.fields.Back}`;
+  return haystack.includes(literal);
+}
+
 function createAnkiMockHarness(initialNotes = []) {
   const notes = new Map();
   const cardToNote = new Map();
@@ -161,7 +174,16 @@ function createAnkiMockHarness(initialNotes = []) {
     if (action === 'addNote') {
       const note = body.params.note;
       const incomingPlain = stripHtmlForAnkiCheck(note.fields.Front);
-      const dup = [...notes.values()].find(n => stripHtmlForAnkiCheck(n.fields.Front) === incomingPlain);
+      const scope = note.options?.duplicateScope;
+      const scopeDeck = note.options?.duplicateScopeOptions?.deckName || note.deckName;
+      const checkChildren = note.options?.duplicateScopeOptions?.checkChildren !== false;
+      const dup = [...notes.values()].find(n => {
+        if (stripHtmlForAnkiCheck(n.fields.Front) !== incomingPlain) return false;
+        if (scope === 'deck') {
+          return checkChildren ? (n.deckName === scopeDeck || n.deckName.startsWith(scopeDeck + '::')) : n.deckName === scopeDeck;
+        }
+        return true;
+      });
       if (dup) return { result: null, error: 'cannot create note because it is a duplicate' };
       const noteId = nextNoteId++;
       const cardId = nextCardId++;
@@ -183,14 +205,13 @@ function createAnkiMockHarness(initialNotes = []) {
       const requireTag = /\btag:linguaplay\b/i.test(q);
       const rest = q.replace(/deck:"[^"]*"/g, '');
       const orMatch = rest.match(/\(([^)]+)\)/);
-      const orTerms = orMatch ? [...orMatch[1].matchAll(/"([^"]+)"/g)].map(m => m[1]) : [];
-      const andTerms = [...rest.replace(/\([^)]+\)/g, '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
+      const orTerms = orMatch ? [...orMatch[1].matchAll(/"((?:\\.|[^"])*)"/g)].map(m => m[1]) : [];
+      const andTerms = [...rest.replace(/\([^)]+\)/g, '').matchAll(/"((?:\\.|[^"])*)"/g)].map(m => m[1]);
       const matched = [...notes.values()].filter(n => {
         if (deckPrefix && n.deckName !== deckPrefix && !n.deckName.startsWith(deckPrefix + '::')) return false;
         if (requireTag && !n.tags.some(t => t.toLowerCase() === 'linguaplay')) return false;
-        const haystack = `${n.fields.Front}\n${n.fields.Back}`;
-        if (orTerms.length && !orTerms.some(term => haystack.includes(term))) return false;
-        return andTerms.every(term => haystack.includes(term));
+        if (orTerms.length && !orTerms.some(term => matchAnkiSearchTerm(n, term))) return false;
+        return andTerms.every(term => matchAnkiSearchTerm(n, term));
       });
       return { result: matched.map(n => n.noteId), error: null };
     }
@@ -462,31 +483,51 @@ test('S3: upgrades a matching pre-feature LinguaPlay note without overwriting di
   assert.ok(mock.notes.get(302).fields.Back.includes('old') === false && mock.notes.get(302).fields.Back.includes('other'));
 });
 
-test('S2: rejects non-LinguaPlay notes, child-deck notes, non-Basic note types, and ambiguous duplicates', async () => {
+test('S2/S8: rejects non-LinguaPlay or Cloze duplicates, allows child-deck isolation, and rejects ambiguity', async () => {
   const card = { word: '犬', reading: 'いぬ', romaji: 'inu', sentence: '犬が走る。', meaning: 'dog' };
   const fields = ankiCard.buildAnkiCardFields(card, 'dog', { questionLayout: 'word' });
+  const audio = Buffer.from('webm').toString('base64');
 
-  // 1. Untagged manual note, non-Basic model, and child-deck note must NEVER be overwritten.
-  const isolatedMock = createAnkiMockHarness([
-    { noteId: 401, modelName: 'Basic', deckName: 'Japanese', tags: [], fields },
-    { noteId: 402, modelName: 'Cloze', deckName: 'Japanese', tags: ['linguaplay'], fields },
+  // 1. Child-deck note alone must not block creation in the parent target deck (`duplicateScope: 'deck'`, `checkChildren: false`).
+  const childDeckMock = createAnkiMockHarness([
     { noteId: 403, modelName: 'Basic', deckName: 'Japanese::Subdeck', tags: ['linguaplay'], fields }
   ]);
+  const workerChild = background(storage({
+    linguaplay_anki_deck: 'Japanese',
+    linguaplay_anki_card_settings: { audioPosition: 'question', updateExisting: true }
+  }));
+  workerChild.sandbox.fetch = async (_url, options) => ({
+    ok: true,
+    json: async () => childDeckMock.handle(JSON.parse(options.body))
+  });
+  const childRes = clone(await workerChild.request({ action: 'ADD_ANKI_NOTE', fields, media: [{ kind: 'audio', data: audio }] }));
+  assert.equal(childRes.success, true);
+  assert.equal(childRes.duplicate, undefined, 'Creation in Japanese proceeds instead of colliding with Japanese::Subdeck');
+  assert.equal(childDeckMock.notes.size, 2);
+
+  // 2. Untagged manual note or Cloze note in the target deck must NEVER be overwritten or reported as Already in Anki.
+  const conflictMock = createAnkiMockHarness([
+    { noteId: 401, modelName: 'Basic', deckName: 'Japanese', tags: [], fields },
+    { noteId: 402, modelName: 'Cloze', deckName: 'Japanese', tags: ['linguaplay'], fields }
+  ]);
+  const calls1 = [];
   const worker1 = background(storage({
     linguaplay_anki_deck: 'Japanese',
     linguaplay_anki_card_settings: { audioPosition: 'question', updateExisting: true }
   }));
-  worker1.sandbox.fetch = async (_url, options) => ({
-    ok: true,
-    json: async () => isolatedMock.handle(JSON.parse(options.body))
-  });
-  const audio = Buffer.from('webm').toString('base64');
+  worker1.sandbox.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    calls1.push(body);
+    return { ok: true, json: async () => conflictMock.handle(body) };
+  };
   const res1 = clone(await worker1.request({ action: 'ADD_ANKI_NOTE', fields, media: [{ kind: 'audio', data: audio }] }));
-  // All three candidates fail verification -> Anki addNote reports plain duplicate -> handled safely without overwriting any note!
-  assert.deepEqual(res1, { success: true, duplicate: true });
-  assert.equal(isolatedMock.notes.size, 3);
+  assert.equal(res1.success, false, 'Unverified duplicate conflict must not be reported as Already in Anki');
+  assert.match(res1.error, /unverified or external-deck/);
+  assert.equal(conflictMock.notes.size, 2);
+  assert.equal(calls1.some(c => c.action === 'updateNoteFields'), false);
+  assert.equal(calls1.some(c => c.action === 'deleteMediaFile'), true);
 
-  // 2. Ambiguous matches in exact target deck must fail explicitly and clean up media.
+  // 3. Ambiguous matches in exact target deck must fail explicitly and clean up media.
   const ambiguousMock = createAnkiMockHarness([
     { noteId: 411, modelName: 'Basic', deckName: 'Japanese', tags: ['linguaplay'], fields },
     { noteId: 412, modelName: 'Basic', deckName: 'Japanese', tags: ['linguaplay'], fields }
@@ -506,6 +547,150 @@ test('S2: rejects non-LinguaPlay notes, child-deck notes, non-Basic note types, 
   assert.match(res2.error, /Multiple matching LinguaPlay notes/);
   assert.equal(calls2.some(c => c.action === 'updateNoteFields'), false);
   assert.equal(calls2.some(c => c.action === 'deleteMediaFile'), true);
+});
+
+test('S2/S10: legacy matching checks exact Sentence field and ignores out-of-range numeric HTML entities', async () => {
+  const longerMock = createAnkiMockHarness([
+    {
+      noteId: 701,
+      modelName: 'Basic',
+      deckName: 'LinguaPlay',
+      tags: ['linguaplay'],
+      fields: {
+        Front: '猫 neko',
+        Back: '<div><strong>Meaning:</strong> cat &#1114112;</div><br><div><strong>Sentence:</strong> <b>猫</b>がいるから帰る。</div>'
+      }
+    },
+    {
+      noteId: 702,
+      modelName: 'Basic',
+      deckName: 'LinguaPlay',
+      tags: ['linguaplay'],
+      fields: {
+        Front: '猫 neko',
+        Back: '<div><strong>Meaning:</strong> cat</div><br><div><strong>Sentence:</strong> 犬が走る。</div><div style="color:#94a3b8;">猫がいる example only in translation</div>'
+      }
+    }
+  ]);
+  const worker = background(storage({ linguaplay_anki_card_settings: { updateExisting: true } }));
+  worker.sandbox.fetch = async (_url, options) => ({
+    ok: true,
+    json: async () => longerMock.handle(JSON.parse(options.body))
+  });
+
+  const shorterFields = ankiCard.buildAnkiCardFields(
+    { word: '猫', reading: 'ねこ', romaji: 'neko', sentence: '猫がいる', meaning: 'cat' },
+    'cat (short)',
+    { questionLayout: 'word' }
+  );
+  const res = clone(await worker.request({ action: 'ADD_ANKI_NOTE', fields: shorterFields }));
+  assert.deepEqual(res, { success: true }, 'Distinct longer/translation-only legacy sentences must not be overwritten');
+  assert.equal(longerMock.notes.size, 3);
+  assert.ok(longerMock.notes.get(701).fields.Back.includes('猫</b>がいるから帰る。'));
+  assert.ok(longerMock.notes.get(702).fields.Back.includes('犬が走る。'));
+});
+
+test('S3/S7: key-only search escapes colon and exhausts more than 50 candidates without truncation', async () => {
+  const targetCard = { word: '走る', reading: 'はしる', romaji: 'hashiru', sentence: '朝に走る。', meaning: 'to run' };
+  const targetFields = ankiCard.buildAnkiCardFields(targetCard, 'to run', { questionLayout: 'sentence' });
+  const targetKey = ankiCard.computeAnkiCardKey(targetCard.word, targetCard.sentence);
+
+  // Build 60 dummy noise notes sharing the same word, plus an existing key-only match whose visible text doesn't even repeat `走る`.
+  const seeds = [];
+  for (let i = 0; i < 60; i++) {
+    seeds.push({
+      noteId: 800 + i,
+      modelName: 'Basic',
+      deckName: 'LinguaPlay',
+      tags: ['linguaplay'],
+      fields: ankiCard.buildAnkiCardFields(
+        { word: '走る', reading: 'はしる', romaji: 'hashiru', sentence: `別の文${i}で走る。`, meaning: 'noise' },
+        `noise ${i}`
+      )
+    });
+  }
+  seeds.push({
+    noteId: 999,
+    modelName: 'Basic',
+    deckName: 'LinguaPlay',
+    tags: ['linguaplay'],
+    fields: {
+      Front: `<div class="lp-anki-card"><span class="lp-anki-card-key" hidden>lpcard:${targetKey}</span></div>`,
+      Back: '<div>original custom edited card without word surface</div>'
+    }
+  });
+
+  const mock = createAnkiMockHarness(seeds);
+  const queries = [];
+  const worker = background(storage({ linguaplay_anki_card_settings: { updateExisting: true } }));
+  worker.sandbox.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === 'findNotes') queries.push(body.params.query);
+    return { ok: true, json: async () => mock.handle(body) };
+  };
+
+  const wordFields = ankiCard.buildAnkiCardFields(targetCard, 'to run (updated)', { questionLayout: 'word' });
+  const res = clone(await worker.request({ action: 'ADD_ANKI_NOTE', fields: wordFields }));
+  assert.deepEqual(res, { success: true, updated: true });
+  assert.ok(queries[0].includes(`"lpcard\\:${targetKey}"`), 'Search query must escape colon for Anki');
+  assert.equal(queries.length, 1, 'Key-first lookup resolves existing note without needing fallback scan');
+  assert.ok(mock.notes.get(999).fields.Back.includes('to run (updated)'));
+
+  // Now simulate >50 legacy notes with the exact target legacy match at position 56 (beyond 50).
+  const manyLegacy = [];
+  for (let i = 0; i < 55; i++) {
+    manyLegacy.push({
+      noteId: 1200 + i,
+      modelName: 'Basic',
+      deckName: 'LinguaPlay',
+      tags: ['linguaplay'],
+      fields: {
+        Front: '走る hashiru',
+        Back: `<div><strong>Meaning:</strong> n${i}</div><br><div><strong>Sentence:</strong> 文${i}で<b>走る</b>。</div>`
+      }
+    });
+  }
+  manyLegacy.push({
+    noteId: 1300,
+    modelName: 'Basic',
+    deckName: 'LinguaPlay',
+    tags: ['linguaplay'],
+    fields: {
+      Front: '走る hashiru',
+      Back: '<div><strong>Meaning:</strong> old match</div><br><div><strong>Sentence:</strong> 朝に<b>走る</b>。</div>'
+    }
+  });
+  const bigMock = createAnkiMockHarness(manyLegacy);
+  const workerBig = background(storage({ linguaplay_anki_card_settings: { updateExisting: true } }));
+  workerBig.sandbox.fetch = async (_url, options) => ({
+    ok: true,
+    json: async () => bigMock.handle(JSON.parse(options.body))
+  });
+  const bigRes = clone(await workerBig.request({ action: 'ADD_ANKI_NOTE', fields: wordFields }));
+  assert.deepEqual(bigRes, { success: true, updated: true }, 'Must inspect candidates past index 50 without truncating');
+  assert.ok(bigMock.notes.get(1300).fields.Back.includes('to run (updated)'));
+});
+
+test('S9: findNotes errors abort safely and never fall through to addNote', async () => {
+  const fields = ankiCard.buildAnkiCardFields(
+    { word: '花', reading: 'はな', romaji: 'hana', sentence: '花が咲く。', meaning: 'flower' },
+    'flower'
+  );
+  const audio = Buffer.from('webm').toString('base64');
+  const calls = [];
+  const worker = background(storage({ linguaplay_anki_card_settings: { updateExisting: true } }));
+  worker.sandbox.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    if (body.action === 'storeMediaFile') return { ok: true, json: async () => ({ result: body.params.filename, error: null }) };
+    if (body.action === 'deleteMediaFile') return { ok: true, json: async () => ({ result: null, error: null }) };
+    if (body.action === 'findNotes') return { ok: true, json: async () => ({ result: null, error: 'unsupported action' }) };
+    return { ok: true, json: async () => ({ result: 999, error: null }) };
+  };
+  const res = clone(await worker.request({ action: 'ADD_ANKI_NOTE', fields, media: [{ kind: 'audio', data: audio }] }));
+  assert.deepEqual(res, { success: false, error: 'unsupported action' });
+  assert.equal(calls.some(c => c.action === 'addNote'), false);
+  assert.equal(calls.some(c => c.action === 'deleteMediaFile'), true);
 });
 
 test('S4: targets the clicked occurrence offset and handles partial token boundary overlaps', async () => {

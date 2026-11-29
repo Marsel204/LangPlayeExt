@@ -13,8 +13,31 @@ for (const [name, localFails, reply, expected] of [
   ['duplicate', false, {result: null, error: 'cannot create note because it is a duplicate'}, /Already in Anki · stored locally/],
 ]) {
   test('Quick Add reports durable outcomes: ' + name, async () => {
-    const s = storage({}, {fail: localFails});
-    const h = await create({}, {storage: s, fetch: async c => c.category === 'anki' ? response(reply) : response([[['translation']]])});
+    const s = storage(name === 'duplicate' ? {linguaplay_anki_card_settings: {updateExisting: false}} : {}, {fail: localFails});
+    let addedFields = null;
+    const h = await create({}, {
+      storage: s,
+      fetch: async c => {
+        if (c.category !== 'anki') return response([[['translation']]]);
+        const body = JSON.parse(c.options.body);
+        if (body.action === 'addNote') addedFields = body.params.note.fields;
+        if (name === 'Anki failed' && body.action === 'findNotes') return response({result: [], error: null});
+        if (name === 'duplicate') {
+          if (body.action === 'findNotes') return response({result: addedFields ? [55] : [], error: null});
+          if (body.action === 'notesInfo') {
+            return response({
+              result: [{
+                noteId: 55, modelName: 'Basic', tags: ['linguaplay'], cards: [550],
+                fields: {Front: {value: addedFields?.Front || ''}, Back: {value: addedFields?.Back || ''}}
+              }],
+              error: null
+            });
+          }
+          if (body.action === 'cardsInfo') return response({result: [{cardId: 550, deckName: 'LinguaPlay', note: 55}], error: null});
+        }
+        return response(reply);
+      }
+    });
     h.select('猫', '選んだ猫の文', {furigana: 'ねこ', romaji: 'neko'});
     h.renderSentenceTokens('次の字幕');
     await h.click('lp-quick-anki-btn');
@@ -47,7 +70,7 @@ test('Quick Add sends only fields to the worker, which owns Anki settings', asyn
   await flush();
   assert.equal(h.elements.get('lp-quick-anki-btn').textContent, '✓ Added to Anki · stored locally');
   const requests = h.calls.filter(c => c.category === 'anki');
-  assert.deepEqual(requests.map(r => JSON.parse(r.options.body).action), ['findNotes', 'addNote']);
+  assert.deepEqual(requests.map(r => JSON.parse(r.options.body).action), ['findNotes', 'findNotes', 'addNote']);
   assert.ok(requests.every(r => r.context === 'worker'));
   assert.ok(requests.every(r => r.url === 'http://localhost:8765/anki'));
   const {note} = JSON.parse(requests.find(r => JSON.parse(r.options.body).action === 'addNote').options.body).params;

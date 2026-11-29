@@ -42,6 +42,20 @@ function stripHtmlForAnkiCheck(html) {
     .trim();
 }
 
+function matchAnkiSearchTerm(note, rawTerm) {
+  // Model Anki search field syntax: unescaped colons denote field filters (e.g. lpcard:foo),
+  // while backslash-escaped colons (lpcard\:foo) search literal text across all fields.
+  const fieldMatch = rawTerm.match(/^([^:\\]+):([\s\S]*)$/);
+  if (fieldMatch) {
+    const [, fieldName, val] = fieldMatch;
+    const field = Object.entries(note.fields).find(([k]) => k.toLowerCase() === fieldName.toLowerCase());
+    return field ? String(field[1]).includes(val.replace(/\\([:\\"])/g, '$1')) : false;
+  }
+  const literal = rawTerm.replace(/\\([:\\"])/g, '$1');
+  const haystack = `${note.fields.Front}\n${note.fields.Back}`;
+  return haystack.includes(literal);
+}
+
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', chunk => { body += chunk; });
@@ -83,15 +97,25 @@ const server = http.createServer((req, res) => {
     if (payload.action === 'version') {
       result = 6;
     } else if (payload.action === 'addNote') {
-      const incomingPlain = stripHtmlForAnkiCheck(payload.params.note.fields.Front);
-      const existing = [...ankiNotes.values()].find(n => stripHtmlForAnkiCheck(n.fields.Front) === incomingPlain);
+      const note = payload.params.note;
+      const incomingPlain = stripHtmlForAnkiCheck(note.fields.Front);
+      const scope = note.options?.duplicateScope;
+      const scopeDeck = note.options?.duplicateScopeOptions?.deckName || note.deckName;
+      const checkChildren = note.options?.duplicateScopeOptions?.checkChildren !== false;
+      const existing = [...ankiNotes.values()].find(n => {
+        if (stripHtmlForAnkiCheck(n.fields.Front) !== incomingPlain) return false;
+        if (scope === 'deck') {
+          return checkChildren ? (n.deckName === scopeDeck || n.deckName.startsWith(scopeDeck + '::')) : n.deckName === scopeDeck;
+        }
+        return true;
+      });
       if (existing) {
         error = 'cannot create note because it is a duplicate';
       } else {
         result = nextNoteId++;
         const cardId = nextCardId++;
-        ankiNotes.set(result, { noteId: result, cards: [cardId], modelName: payload.params.note.modelName || 'Basic', ...payload.params.note });
-        ankiCards.set(cardId, { cardId, deckName: payload.params.note.deckName, note: result });
+        ankiNotes.set(result, { noteId: result, cards: [cardId], modelName: note.modelName || 'Basic', ...note });
+        ankiCards.set(cardId, { cardId, deckName: note.deckName, note: result });
       }
     } else if (payload.action === 'findNotes') {
       const q = String(payload.params?.query || '');
@@ -100,14 +124,13 @@ const server = http.createServer((req, res) => {
       const requireTag = /\btag:linguaplay\b/i.test(q);
       const rest = q.replace(/deck:"[^"]*"/g, '');
       const orMatch = rest.match(/\(([^)]+)\)/);
-      const orTerms = orMatch ? [...orMatch[1].matchAll(/"([^"]+)"/g)].map(m => m[1]) : [];
-      const andTerms = [...rest.replace(/\([^)]+\)/g, '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
+      const orTerms = orMatch ? [...orMatch[1].matchAll(/"((?:\\.|[^"])*)"/g)].map(m => m[1]) : [];
+      const andTerms = [...rest.replace(/\([^)]+\)/g, '').matchAll(/"((?:\\.|[^"])*)"/g)].map(m => m[1]);
       result = [...ankiNotes.values()].filter(n => {
         if (deckPrefix && n.deckName !== deckPrefix && !n.deckName.startsWith(deckPrefix + '::')) return false;
         if (requireTag && !(n.tags || []).some(t => t.toLowerCase() === 'linguaplay')) return false;
-        const haystack = `${n.fields.Front}\n${n.fields.Back}`;
-        if (orTerms.length && !orTerms.some(term => haystack.includes(term))) return false;
-        return andTerms.every(term => haystack.includes(term));
+        if (orTerms.length && !orTerms.some(term => matchAnkiSearchTerm(n, term))) return false;
+        return andTerms.every(term => matchAnkiSearchTerm(n, term));
       }).map(n => n.noteId);
     } else if (payload.action === 'notesInfo') {
       result = payload.params.notes.map(id => {
