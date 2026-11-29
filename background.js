@@ -1038,17 +1038,21 @@ function stripAnkiSoundTags(html) {
   return String(html || '').replace(/(?:<br\s*\/?>)*\[sound:[^\]]+\]/gi, '').trim();
 }
 
+function normalizeAnkiMatchText(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
 function extractAnkiFrontSearchText(html) {
-  return decodeHtmlEntityText(
-    stripAnkiSoundTags(html)
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<rt[\s\S]*?<\/rt>/gi, '')
-      .replace(/\blpcard:[0-9a-f]{16}\b/gi, ' ')
-      .replace(/<\/?(?:br|div|p|li|tr|details|summary|blockquote|hr)\b[^>]*>/gi, ' ')
-      .replace(/<[^>]+>/g, '')
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
+  return normalizeAnkiMatchText(
+    decodeHtmlEntityText(
+      stripAnkiSoundTags(html)
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<rt[\s\S]*?<\/rt>/gi, '')
+        .replace(/\blpcard:[0-9a-f]{16}\b/gi, ' ')
+        .replace(/<\/?(?:br|div|p|li|tr|details|summary|blockquote|hr)\b[^>]*>/gi, ' ')
+        .replace(/<[^>]+>/g, '')
+    )
+  );
 }
 
 function extractAnkiCardIdentity(frontHtml, backHtml = '') {
@@ -1101,17 +1105,18 @@ function noteMatchesTargetCard(info, front, targetIdentity, { allowLegacy = true
   if (targetIdentity.cardKey) {
     if (cand.cardKey) {
       if (cand.cardKey !== targetIdentity.cardKey) return false;
-      if (targetIdentity.word && cand.word && cand.word !== targetIdentity.word) return false;
-      if (targetIdentity.sentence && cand.sentence && cand.sentence !== targetIdentity.sentence) return false;
+      if (targetIdentity.word && cand.word && normalizeAnkiMatchText(cand.word) !== normalizeAnkiMatchText(targetIdentity.word)) return false;
+      if (targetIdentity.sentence && cand.sentence && normalizeAnkiMatchText(cand.sentence) !== normalizeAnkiMatchText(targetIdentity.sentence)) return false;
       return true;
     }
     if (!allowLegacy || !targetIdentity.word) return false;
-    const word = targetIdentity.word;
+    const word = normalizeAnkiMatchText(targetIdentity.word);
     const frontMatchesWord = cand.plainFront === word || cand.plainFront.startsWith(word + ' ');
     if (!frontMatchesWord) return false;
     const legacySentence = extractLegacySentenceFromBack(noteBack);
-    if (targetIdentity.sentence) {
-      return legacySentence !== null && legacySentence === targetIdentity.sentence;
+    const targetSentence = normalizeAnkiMatchText(targetIdentity.sentence);
+    if (targetSentence) {
+      return legacySentence !== null && legacySentence === targetSentence;
     }
     return legacySentence === null || legacySentence === '';
   }

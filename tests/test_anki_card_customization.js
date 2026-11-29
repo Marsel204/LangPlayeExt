@@ -549,7 +549,7 @@ test('S2/S8: rejects non-LinguaPlay or Cloze duplicates, allows child-deck isola
   assert.equal(calls2.some(c => c.action === 'deleteMediaFile'), true);
 });
 
-test('S2/S10: legacy matching checks exact Sentence field and ignores out-of-range numeric HTML entities', async () => {
+test('S2/S10: legacy matching checks exact Sentence field with shared whitespace normalization and safe entity bounds', async () => {
   const longerMock = createAnkiMockHarness([
     {
       noteId: 701,
@@ -558,7 +558,7 @@ test('S2/S10: legacy matching checks exact Sentence field and ignores out-of-ran
       tags: ['linguaplay'],
       fields: {
         Front: '猫 neko',
-        Back: '<div><strong>Meaning:</strong> cat &#1114112;</div><br><div><strong>Sentence:</strong> <b>猫</b>がいるから帰る。</div>'
+        Back: '<div><strong>Meaning:</strong> cat</div><br><div><strong>Sentence:</strong> <b>猫</b>がいるから帰る。 &#1114112; &#x110000;</div>'
       }
     },
     {
@@ -569,6 +569,16 @@ test('S2/S10: legacy matching checks exact Sentence field and ignores out-of-ran
       fields: {
         Front: '猫 neko',
         Back: '<div><strong>Meaning:</strong> cat</div><br><div><strong>Sentence:</strong> 犬が走る。</div><div style="color:#94a3b8;">猫がいる example only in translation</div>'
+      }
+    },
+    {
+      noteId: 703,
+      modelName: 'Basic',
+      deckName: 'LinguaPlay',
+      tags: ['linguaplay'],
+      fields: {
+        Front: '猫 neko',
+        Back: '<div><strong>Meaning:</strong> cat</div><br><div><strong>Sentence:</strong> <b>猫</b>\u3000がいる。</div>'
       }
     }
   ]);
@@ -585,9 +595,20 @@ test('S2/S10: legacy matching checks exact Sentence field and ignores out-of-ran
   );
   const res = clone(await worker.request({ action: 'ADD_ANKI_NOTE', fields: shorterFields }));
   assert.deepEqual(res, { success: true }, 'Distinct longer/translation-only legacy sentences must not be overwritten');
-  assert.equal(longerMock.notes.size, 3);
+  assert.equal(longerMock.notes.size, 4);
   assert.ok(longerMock.notes.get(701).fields.Back.includes('猫</b>がいるから帰る。'));
   assert.ok(longerMock.notes.get(702).fields.Back.includes('犬が走る。'));
+
+  // Re-saving legacy note 703 whose sentence uses ideographic space (U+3000) matches cleanly after shared normalization.
+  const spaceFields = ankiCard.buildAnkiCardFields(
+    { word: '猫', reading: 'ねこ', romaji: 'neko', sentence: '猫\u3000がいる。', meaning: 'cat' },
+    'cat (ideographic space updated)',
+    { questionLayout: 'word' }
+  );
+  const spaceRes = clone(await worker.request({ action: 'ADD_ANKI_NOTE', fields: spaceFields }));
+  assert.deepEqual(spaceRes, { success: true, updated: true });
+  assert.equal(longerMock.notes.size, 4);
+  assert.ok(longerMock.notes.get(703).fields.Back.includes('cat (ideographic space updated)'));
 });
 
 test('S3/S7: key-only search escapes colon and exhausts more than 50 candidates without truncation', async () => {
