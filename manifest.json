@@ -52,6 +52,7 @@
         "js/japanese-parser.js",
         "lib/yomitan-deinflector.js",
         "js/grammar-patterns.js",
+        "js/explainer-video.js",
         "content.js"
       ],
       "css": [

@@ -635,7 +635,11 @@ content_code = r"""/**
   let drawerContextNeighbors = {previous: '', next: ''};
   let drawerActiveWord = '';
   let activeGrammarHighlight = null;
+  let drawerGrammarMatches = [];
   let askSenseiQuestion = null;
+  let openExplainerVideo = null;
+  let closeExplainerVideo = () => {};
+  let syncExplainerTranslation = () => {};
   // Word status: an explicit choice wins; saved cards count as learning.
   let wordStatus = {};
   // Choices not yet confirmed by storage: word -> {status, seq}. They overlay
@@ -2311,6 +2315,12 @@ Respond in JSON only:
     return null;
   }
 
+  function getExplainerVideoEngine() {
+    if (typeof LinguaPlayExplainerVideo !== 'undefined' && typeof LinguaPlayExplainerVideo?.buildExplainerScript === 'function') return LinguaPlayExplainerVideo;
+    if (typeof window !== 'undefined' && typeof window.LinguaPlayExplainerVideo?.buildExplainerScript === 'function') return window.LinguaPlayExplainerVideo;
+    return null;
+  }
+
   function applyGrammarHighlight(spans) {
     const container = document.getElementById('lp-sentence-jp');
     if (!container) return;
@@ -2367,6 +2377,7 @@ Respond in JSON only:
 
     const detector = getGrammarDetector();
     const matches = sentence && detector ? detector.detectGrammarPatterns(sentence) : [];
+    drawerGrammarMatches = matches;
     list.innerHTML = '';
     if (!matches.length) {
       section.hidden = true;
@@ -2455,6 +2466,9 @@ Respond in JSON only:
         body.appendChild(noteEl);
       }
 
+      const actionRow = document.createElement('div');
+      actionRow.className = 'lp-grammar-card-actions';
+
       const askBtn = document.createElement('button');
       askBtn.type = 'button';
       askBtn.className = 'lp-grammar-ask-btn';
@@ -2465,7 +2479,17 @@ Respond in JSON only:
           askSenseiQuestion(`Explain the ${match.level} grammar pattern "${match.pattern}" (${match.matched || match.pattern}) in this sentence and give one short example.`);
         }
       });
-      body.appendChild(askBtn);
+      actionRow.appendChild(askBtn);
+
+      const videoBtn = document.createElement('button');
+      videoBtn.type = 'button';
+      videoBtn.className = 'lp-grammar-video-btn';
+      videoBtn.textContent = 'Explainer video';
+      videoBtn.addEventListener('click', () => {
+        if (typeof openExplainerVideo === 'function') openExplainerVideo({ preferredGrammarId: match.id });
+      });
+      actionRow.appendChild(videoBtn);
+      body.appendChild(actionRow);
 
       card.appendChild(body);
       card.addEventListener('mouseenter', () => applyGrammarHighlight(match.spans));
@@ -2496,6 +2520,7 @@ Respond in JSON only:
       if (chatEnglish) chatEnglish.textContent = translation || '';
       if (retry) retry.hidden = !!translation;
       const status = document.getElementById('lp-sentence-speed'); if (status) status.textContent = '';
+      if (translation) syncExplainerTranslation(sentence, version, translation);
     });
   }
 
@@ -2855,6 +2880,7 @@ Respond in JSON only:
     } catch (e) {}
 
     if (!isAppEnabled) {
+      closeExplainerVideo();
       clearLineBoundary();
       activeAnalysis = null;
       lastAiData = null;
@@ -3154,6 +3180,7 @@ Respond in JSON only:
         <div class="lp-study-actions">
           <button type="button" id="lp-quick-anki-btn" class="linguaplay-btn linguaplay-btn-secondary">Save card</button>
           <button type="button" id="lp-ai-btn" class="linguaplay-btn linguaplay-btn-secondary">Explain this sentence</button>
+          <button type="button" id="lp-explainer-video-btn" class="linguaplay-btn linguaplay-btn-secondary">Explainer video</button>
         </div>
         <div id="lp-ai-section">
           <div id="lp-ai-loading" role="status" style="display:none;">Sensei is analyzing…</div>
@@ -3728,8 +3755,461 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
     ['click', 'keydown', 'keyup', 'pointerdown', 'pointerup', 'mousedown', 'mouseup'].forEach(name => drawer.addEventListener(name, event => event.stopPropagation()));
     // Keep native panel scrolling without invoking the player's recommendation gestures.
     ['wheel', 'touchmove'].forEach(name => drawer.addEventListener(name, event => event.stopPropagation(), { passive: true }));
+    function setupExplainerVideoModal() {
+      let modal = document.getElementById('lp-explainer-modal');
+      if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'lp-explainer-modal';
+        modal.className = 'hidden';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'lp-explainer-title');
+        modal.innerHTML = `
+          <div class="lp-explainer-shell">
+            <div class="lp-explainer-phone-col">
+              <div class="lp-explainer-phone" data-orientation="vertical" data-aspect="9:16">
+                <canvas id="lp-explainer-canvas" width="720" height="1280" aria-label="Vertical 9:16 Japanese sentence explainer preview"></canvas>
+              </div>
+            </div>
+            <div class="lp-explainer-controls-col">
+              <div class="lp-explainer-head">
+                <div>
+                  <h2 id="lp-explainer-title">Vertical Explainer</h2>
+                  <p id="lp-explainer-meta" class="lp-explainer-meta">9:16 · 720×1280 · Text-only</p>
+                </div>
+                <button type="button" id="lp-explainer-close-btn" class="lp-explainer-icon-btn" aria-label="Close explainer video">Close</button>
+              </div>
+              <div class="lp-explainer-transport">
+                <button type="button" id="lp-explainer-play-btn" class="linguaplay-btn linguaplay-btn-primary">Pause</button>
+                <button type="button" id="lp-explainer-replay-btn" class="linguaplay-btn linguaplay-btn-secondary">Replay</button>
+                <span id="lp-explainer-time" class="lp-explainer-time">0:00 / 0:00</span>
+              </div>
+              <label class="lp-explainer-scrub-label">
+                <span>Timeline</span>
+                <input type="range" id="lp-explainer-scrub" min="0" max="1000" value="0" step="1" aria-label="Explainer video timeline">
+              </label>
+              <div id="lp-explainer-scenes" class="lp-explainer-scenes" role="group" aria-label="Jump to scene"></div>
+              <div class="lp-explainer-options">
+                <div class="lp-explainer-option-row">
+                  <span>Readings</span>
+                  <div class="lp-explainer-seg" role="group" aria-label="Explainer reading style">
+                    <button type="button" id="lp-explainer-reading-romaji" data-reading="romaji" aria-pressed="true">Romaji</button>
+                    <button type="button" id="lp-explainer-reading-furigana" data-reading="furigana" aria-pressed="false">Furigana</button>
+                  </div>
+                </div>
+                <label class="lp-explainer-check">
+                  <input type="checkbox" id="lp-explainer-audio-toggle" checked>
+                  <span>Include synthesized ambient chimes</span>
+                </label>
+              </div>
+              <div class="lp-explainer-export-row">
+                <button type="button" id="lp-explainer-export-btn" class="linguaplay-btn linguaplay-btn-primary">Download vertical video</button>
+                <button type="button" id="lp-explainer-cancel-export-btn" class="linguaplay-btn linguaplay-btn-secondary" hidden>Cancel</button>
+              </div>
+              <p id="lp-explainer-status" class="lp-explainer-status" role="status" aria-live="polite">Built from caption text and synthesized audio — zero source video or audio capture.</p>
+            </div>
+          </div>
+        `;
+        document.body.appendChild(modal);
+      }
+
+      const canvas = modal.querySelector('#lp-explainer-canvas');
+      const playBtn = modal.querySelector('#lp-explainer-play-btn');
+      const replayBtn = modal.querySelector('#lp-explainer-replay-btn');
+      const timeEl = modal.querySelector('#lp-explainer-time');
+      const scrubEl = modal.querySelector('#lp-explainer-scrub');
+      const scenesEl = modal.querySelector('#lp-explainer-scenes');
+      const metaEl = modal.querySelector('#lp-explainer-meta');
+      const statusEl = modal.querySelector('#lp-explainer-status');
+      const romajiBtn = modal.querySelector('#lp-explainer-reading-romaji');
+      const furiganaBtn = modal.querySelector('#lp-explainer-reading-furigana');
+      const audioToggle = modal.querySelector('#lp-explainer-audio-toggle');
+      const exportBtn = modal.querySelector('#lp-explainer-export-btn');
+      const cancelExportBtn = modal.querySelector('#lp-explainer-cancel-export-btn');
+      const closeBtn = modal.querySelector('#lp-explainer-close-btn');
+
+      let currentScript = null;
+      let currentSourceInput = null;
+      let currentModalContextVersion = -1;
+      let currentReadingStyle = 'romaji';
+      let isPlaying = false;
+      let currentTime = 0;
+      let playStartWall = 0;
+      let playStartOffset = 0;
+      let rafId = 0;
+      let previewAudio = null;
+      let exportController = null;
+      let pendingTranslationRefresh = false;
+      let lastTriggerEl = null;
+
+      function formatClock(sec) {
+        const s = Math.max(0, Math.floor(sec || 0));
+        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+      }
+
+      function stopPreviewAudio() {
+        if (previewAudio) {
+          try { previewAudio.stop(); } catch {}
+          previewAudio = null;
+        }
+      }
+
+      function stopPlaybackLoop() {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        isPlaying = false;
+        stopPreviewAudio();
+        if (playBtn) playBtn.textContent = 'Play';
+      }
+
+      function renderAt(t) {
+        const engine = getExplainerVideoEngine();
+        if (!engine || !currentScript || !canvas) return;
+        currentTime = Math.max(0, Math.min(currentScript.duration, t));
+        const ctx = typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+        if (ctx) engine.renderExplainerFrame(ctx, currentScript, currentTime);
+        if (timeEl) timeEl.textContent = `${formatClock(currentTime)} / ${formatClock(currentScript.duration)}`;
+        if (scrubEl && currentScript.duration > 0) {
+          scrubEl.value = String(Math.round((currentTime / currentScript.duration) * 1000));
+        }
+        if (scenesEl) {
+          const btns = scenesEl.querySelectorAll('button');
+          currentScript.scenes.forEach((sc, idx) => {
+            const active = currentTime >= sc.start && (currentTime < sc.end || idx === currentScript.scenes.length - 1);
+            if (btns[idx]) btns[idx].setAttribute('aria-pressed', active ? 'true' : 'false');
+          });
+        }
+      }
+
+      function startPlayback(fromTime = currentTime, { allowRestart = true } = {}) {
+        const engine = getExplainerVideoEngine();
+        if (!engine || !currentScript) return;
+        stopPlaybackLoop();
+        const atEnd = fromTime >= currentScript.duration - 0.05;
+        if (atEnd && !allowRestart) {
+          renderAt(currentScript.duration);
+          return;
+        }
+        const startAt = atEnd ? 0 : Math.max(0, fromTime);
+        currentTime = startAt;
+        isPlaying = true;
+        playStartWall = performance.now();
+        playStartOffset = startAt;
+        if (playBtn) playBtn.textContent = 'Pause';
+        if (audioToggle?.checked) {
+          try {
+            previewAudio = engine.startExplainerAudio(currentScript, { toSpeakers: true, toStream: false, startOffset: startAt });
+          } catch { previewAudio = null; }
+        }
+        function tick() {
+          if (!isPlaying || !currentScript) return;
+          const nextT = playStartOffset + (performance.now() - playStartWall) / 1000;
+          if (nextT >= currentScript.duration) {
+            renderAt(currentScript.duration);
+            stopPlaybackLoop();
+            return;
+          }
+          renderAt(nextT);
+          rafId = requestAnimationFrame(tick);
+        }
+        renderAt(startAt);
+        rafId = requestAnimationFrame(tick);
+      }
+
+      function seekTo(targetT) {
+        if (!currentScript) return;
+        const clamped = Math.max(0, Math.min(currentScript.duration, targetT));
+        if (clamped >= currentScript.duration - 0.02) {
+          stopPlaybackLoop();
+          renderAt(currentScript.duration);
+          return;
+        }
+        if (isPlaying) startPlayback(clamped, { allowRestart: false });
+        else renderAt(clamped);
+      }
+
+      function renderSceneButtons() {
+        if (!scenesEl || !currentScript) return;
+        scenesEl.innerHTML = '';
+        currentScript.scenes.forEach((sc, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lp-explainer-scene-btn';
+          btn.textContent = `${idx + 1}. ${sc.label}`;
+          btn.setAttribute('aria-pressed', idx === 0 ? 'true' : 'false');
+          btn.addEventListener('click', () => {
+            if (isPlaying) startPlayback(sc.start + 0.05);
+            else renderAt(sc.start + 0.05);
+          });
+          scenesEl.appendChild(btn);
+        });
+      }
+
+      function applyScript(readingStyle) {
+        const engine = getExplainerVideoEngine();
+        if (!engine || !currentSourceInput) return;
+        const wasPlaying = isPlaying;
+        const keepTime = currentTime;
+        currentReadingStyle = readingStyle;
+        stopPlaybackLoop();
+        currentScript = engine.buildExplainerScript({ ...currentSourceInput, readingStyle });
+        if (romajiBtn) romajiBtn.setAttribute('aria-pressed', readingStyle === 'romaji' ? 'true' : 'false');
+        if (furiganaBtn) furiganaBtn.setAttribute('aria-pressed', readingStyle === 'furigana' ? 'true' : 'false');
+        if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
+        renderSceneButtons();
+        if (wasPlaying) startPlayback(Math.min(keepTime, currentScript.duration), { allowRestart: false });
+        else renderAt(Math.min(keepTime, currentScript.duration));
+      }
+
+      syncExplainerTranslation = function onTranslationReady(sentence, version, translation) {
+        if (!modal || modal.classList.contains('hidden')) return;
+        if (!currentSourceInput || version !== currentModalContextVersion || sentence !== currentSourceInput.sentence) return;
+        if (!translation || currentSourceInput.translation === translation) return;
+        currentSourceInput = { ...currentSourceInput, translation };
+        if (exportController) {
+          pendingTranslationRefresh = true;
+        } else {
+          pendingTranslationRefresh = false;
+          applyScript(currentReadingStyle);
+        }
+      };
+
+      function collectCurrentSentenceInput(options = {}) {
+        const sentence = (drawerContextSentence || document.getElementById('lp-sentence-jp')?.textContent || activeLiveSentence || '').trim();
+        const rawTokens = sentence ? tokenize(sentence) : [];
+        let offset = 0;
+        const tokens = rawTokens.map(tok => {
+          const start = Number.isInteger(tok.start) ? tok.start : sentence.indexOf(tok.surface, offset);
+          const end = Number.isInteger(tok.end) ? tok.end : (start >= 0 ? start + tok.surface.length : offset + tok.surface.length);
+          offset = Math.max(offset, end);
+          const base = tok.baseForm || tok.surface;
+          const readingObj = getWordReading(tok.surface);
+          const furigana = tok.furigana || tok.reading || readingObj.furigana || '';
+          const romaji = tok.romaji || toModifiedHepburnRomaji(furigana, tok.surface);
+          const meaningRaw = wordGlosses.get(base) || wordGlosses.get(tok.surface) || JDICT[base] || JDICT[tok.surface] || '';
+          const meaning = typeof meaningRaw === 'string' ? meaningRaw.replace(/<[^>]+>/g, '').split(';')[0].trim() : '';
+          return {
+            surface: tok.surface,
+            baseForm: base,
+            furigana,
+            romaji,
+            meaning,
+            status: statusOfWord(base, tok.surface),
+            start: start >= 0 ? start : 0,
+            end,
+          };
+        });
+
+        const detector = getGrammarDetector();
+        let grammarMatches = drawerGrammarMatches.length
+          ? [...drawerGrammarMatches]
+          : (sentence && detector ? detector.detectGrammarPatterns(sentence) : []);
+        if (options.preferredGrammarId && grammarMatches.length > 1) {
+          const idx = grammarMatches.findIndex(m => m && m.id === options.preferredGrammarId);
+          if (idx > 0) {
+            const [picked] = grammarMatches.splice(idx, 1);
+            grammarMatches.unshift(picked);
+          }
+        }
+
+        const enText = (document.getElementById('lp-sentence-en')?.textContent || '').trim();
+        const translation = enText && !/^(Translating|Sentence translation unavailable)/i.test(enText) ? enText : '';
+        const aiData = lastAiData && lastAiData.contextVersion === drawerContextVersion ? lastAiData : null;
+        return {
+          sentence,
+          translation,
+          tokens,
+          grammarMatches,
+          selectedWord: drawerActiveWord || '',
+          aiData,
+        };
+      }
+
+      closeExplainerVideo = function closeExplainer() {
+        stopPlaybackLoop();
+        pendingTranslationRefresh = false;
+        if (exportController) {
+          try { exportController.abort(); } catch {}
+          exportController = null;
+        }
+        if (exportBtn) { exportBtn.disabled = false; exportBtn.textContent = 'Download vertical video'; }
+        if (cancelExportBtn) cancelExportBtn.hidden = true;
+        if (modal && !modal.classList.contains('hidden')) {
+          modal.classList.add('hidden');
+          if (lastTriggerEl?.isConnected) lastTriggerEl.focus({ preventScroll: true });
+        }
+        lastTriggerEl = null;
+      };
+
+      openExplainerVideo = function openExplainer(options = {}) {
+        const engine = getExplainerVideoEngine();
+        if (!engine) return;
+        const sourceInput = collectCurrentSentenceInput(options);
+        if (!sourceInput.sentence) return;
+
+        lastTriggerEl = typeof document.activeElement?.focus === 'function' ? document.activeElement : null;
+        const mountRoot = document.fullscreenElement || document.body;
+        if (modal.parentNode !== mountRoot) mountRoot.appendChild(modal);
+
+        currentSourceInput = sourceInput;
+        currentModalContextVersion = drawerContextVersion;
+        currentTime = 0;
+        const initialStyle = readingMode === 'furigana' ? 'furigana' : 'romaji';
+        currentReadingStyle = initialStyle;
+        currentScript = engine.buildExplainerScript({ ...sourceInput, readingStyle: initialStyle });
+        if (romajiBtn) romajiBtn.setAttribute('aria-pressed', initialStyle === 'romaji' ? 'true' : 'false');
+        if (furiganaBtn) furiganaBtn.setAttribute('aria-pressed', initialStyle === 'furigana' ? 'true' : 'false');
+        if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
+        if (statusEl) statusEl.textContent = 'Built from caption text and synthesized audio — zero source video or audio capture.';
+        if (exportBtn) { exportBtn.disabled = false; exportBtn.textContent = 'Download vertical video'; }
+        if (cancelExportBtn) cancelExportBtn.hidden = true;
+        renderSceneButtons();
+
+        modal.classList.remove('hidden');
+        closeBtn?.focus({ preventScroll: true });
+
+        const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (reduceMotion) renderAt(currentScript.scenes[2]?.start + 0.8 || 0);
+        else startPlayback(0);
+      };
+
+      playBtn?.addEventListener('click', () => {
+        if (isPlaying) stopPlaybackLoop();
+        else startPlayback(currentTime);
+      });
+      replayBtn?.addEventListener('click', () => startPlayback(0));
+      scrubEl?.addEventListener('input', () => {
+        if (!currentScript) return;
+        seekTo((Number(scrubEl.value) / 1000) * currentScript.duration);
+      });
+      romajiBtn?.addEventListener('click', () => applyScript('romaji'));
+      furiganaBtn?.addEventListener('click', () => applyScript('furigana'));
+      audioToggle?.addEventListener('change', () => {
+        if (isPlaying) startPlayback(currentTime);
+      });
+      closeBtn?.addEventListener('click', closeExplainerVideo);
+      modal.addEventListener('click', (event) => {
+        if (event.target === modal) closeExplainerVideo();
+      });
+
+      exportBtn?.addEventListener('click', async () => {
+        const engine = getExplainerVideoEngine();
+        if (!engine || !currentScript || exportController) return;
+        stopPlaybackLoop();
+        const controller = new AbortController();
+        exportController = controller;
+        exportBtn.disabled = true;
+        exportBtn.textContent = 'Rendering 0%…';
+        if (cancelExportBtn) {
+          cancelExportBtn.hidden = false;
+          cancelExportBtn.focus({ preventScroll: true });
+        }
+        if (statusEl) statusEl.textContent = 'Recording 9:16 vertical video in real time…';
+
+        try {
+          const result = await engine.exportExplainerVideo(currentScript, {
+            withAudio: !!audioToggle?.checked,
+            signal: controller.signal,
+            onProgress(fraction) {
+              if (exportController !== controller) return;
+              const pct = Math.min(100, Math.round(fraction * 100));
+              exportBtn.textContent = `Rendering ${pct}%…`;
+              renderAt(fraction * currentScript.duration);
+            },
+          });
+          if (exportController !== controller) return;
+          const url = URL.createObjectURL(result.blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = result.filename;
+          link.style.display = 'none';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+          if (statusEl) {
+            const kb = Math.max(1, Math.round(result.blob.size / 1024));
+            statusEl.textContent = `Saved ${result.filename} (${result.width}×${result.height}, ${kb} KB).`;
+          }
+        } catch (err) {
+          if (exportController !== controller) return;
+          if (statusEl) {
+            statusEl.textContent = err?.message === 'Export cancelled.'
+              ? 'Export cancelled.'
+              : `Export failed: ${err?.message || 'Unknown error'}`;
+          }
+        } finally {
+          if (exportController !== controller) return;
+          const focusWasCancel = document.activeElement === cancelExportBtn || !modal.contains(document.activeElement);
+          exportController = null;
+          exportBtn.disabled = false;
+          exportBtn.textContent = 'Download vertical video';
+          if (cancelExportBtn) cancelExportBtn.hidden = true;
+          if (pendingTranslationRefresh && !modal.classList.contains('hidden')) {
+            pendingTranslationRefresh = false;
+            applyScript(currentReadingStyle);
+          }
+          if (!modal.classList.contains('hidden') && focusWasCancel) {
+            exportBtn.focus({ preventScroll: true });
+          }
+        }
+      });
+
+      cancelExportBtn?.addEventListener('click', () => {
+        if (exportController) {
+          try { exportController.abort(); } catch {}
+        }
+      });
+
+      ['click', 'keydown', 'keyup', 'pointerdown', 'pointerup', 'mousedown', 'mouseup'].forEach(name => {
+        modal.addEventListener(name, event => event.stopPropagation());
+      });
+      ['wheel', 'touchmove'].forEach(name => {
+        modal.addEventListener(name, event => event.stopPropagation(), { passive: true });
+      });
+    }
+
+    setupExplainerVideoModal();
+    const explainerBtn = document.getElementById('lp-explainer-video-btn');
+    if (explainerBtn) {
+      explainerBtn.addEventListener('click', () => {
+        if (typeof openExplainerVideo === 'function') openExplainerVideo();
+      });
+    }
+
     document.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.defaultPrevented) return;
+      const explainerModal = document.getElementById('lp-explainer-modal');
+      if (explainerModal && !explainerModal.classList.contains('hidden')) {
+        if (event.key === 'Escape') {
+          event.preventDefault(); event.stopImmediatePropagation();
+          closeExplainerVideo();
+          return;
+        }
+        if (event.key === 'Tab') {
+          const focusable = Array.from(explainerModal.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])'))
+            .filter(el => !el.hidden && el.offsetParent !== null);
+          if (focusable.length) {
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            const active = document.activeElement;
+            if (!explainerModal.contains(active)) {
+              event.preventDefault(); event.stopImmediatePropagation();
+              (event.shiftKey ? last : first).focus({ preventScroll: true });
+            } else if (event.shiftKey && active === first) {
+              event.preventDefault(); event.stopImmediatePropagation();
+              last.focus({ preventScroll: true });
+            } else if (!event.shiftKey && active === last) {
+              event.preventDefault(); event.stopImmediatePropagation();
+              first.focus({ preventScroll: true });
+            }
+          }
+          return;
+        }
+      }
+      if (event.key !== 'Escape') return;
       if (!drawer.classList.contains('hidden') || !playerUI.subtitlePanel.hidden) {
         event.preventDefault(); event.stopImmediatePropagation();
         playerUI.subtitlePanel.hidden = true; closeStudy();
@@ -4325,6 +4805,8 @@ Respond with ONLY valid JSON:
     captionTranslationFailures.clear(); clearCaptionRetry();
     clearLineBoundary(); loopCurrentLine = false; autoPausedIndex = -1; lastLineIndex = -1; updateLineDrillControls();
     if (cardRecording) cardRecording.aborted = true;
+    closeExplainerVideo();
+    drawerGrammarMatches = [];
     if (playerUI?.subtitlePanel) playerUI.subtitlePanel.hidden = true;
     document.getElementById('linguaplay-lyrics-modal')?.classList.add('hidden');
     const identifyButton = document.getElementById('lp-ai-identify-btn');
