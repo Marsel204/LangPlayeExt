@@ -579,7 +579,7 @@ test('the source rule table and browser deinflector remain identical', () => {
   assert.ok(!JSON.stringify(sourceRules).includes('\ufffd'));
 });
 
-function createOptionsHarness(config = {}, { allowed = true, granted = true, fetch: fetchImpl } = {}) {
+function createOptionsHarness(config = {}, { allowed = true, granted = true, fetch: fetchImpl, beforeSet } = {}) {
   const elements = new Map();
   for (const match of fs.readFileSync(path.join(root, 'options.html'), 'utf8').matchAll(/id="([^"]+)"/g)) {
     elements.set(match[1], {
@@ -593,15 +593,24 @@ function createOptionsHarness(config = {}, { allowed = true, granted = true, fet
   }
   const saved = [];
   const requested = [];
+  let storageChanged;
   const sandbox = {
     URL, AbortController, AbortSignal, setTimeout() {},
     fetch: fetchImpl || (async () => ({ ok: true, json: async () => ({ data: [] }) })),
     document: { getElementById: id => elements.get(id), createElement: () => ({}), addEventListener(_event, callback) { sandbox.ready = callback; } },
     chrome: {
-      storage: { local: {
-        get: (_keys, callback) => callback(config),
-        set(values, callback) { saved.push(values); callback?.(); }
-      } },
+      storage: {
+        onChanged: { addListener(listener) { storageChanged = listener; } },
+        local: {
+          get: (_keys, callback) => callback(config),
+          set(values, callback) {
+            beforeSet?.();
+            saved.push(values);
+            storageChanged?.(Object.fromEntries(Object.entries(values).map(([key, newValue]) => [key, { newValue }])), 'local');
+            callback?.();
+          }
+        }
+      },
       permissions: { contains: async () => allowed, request: async request => { requested.push(request); return granted; } }
     }
   };
@@ -609,6 +618,23 @@ function createOptionsHarness(config = {}, { allowed = true, granted = true, fet
   sandbox.ready();
   return { elements, saved, requested, sandbox };
 }
+
+test('an appearance edit made during a save remains pending even when it matches the previous saved value', async () => {
+  const h = createOptionsHarness({}, { beforeSet: () => {
+    horizontal.value = '50';
+    horizontal.listeners.input();
+  } });
+  const horizontal = h.elements.get('caption-horizontal');
+  horizontal.value = '35';
+  horizontal.listeners.input();
+  await h.elements.get('save-settings-btn').listeners.click();
+  assert.equal(h.saved.at(-1).linguaplay_caption_position.horizontal, 35);
+  assert.equal(horizontal.value, '50');
+  assert.equal(h.elements.get('settings-save-state').textContent, 'Unsaved changes');
+  await h.elements.get('save-settings-btn').listeners.click();
+  assert.equal(h.saved.at(-1).linguaplay_caption_position.horizontal, 50);
+  assert.equal(h.elements.get('settings-save-state').textContent, 'No pending changes');
+});
 
 test('9Router sends chat and JSON analysis through the worker without page-origin fetch', async () => {
   const config = {};

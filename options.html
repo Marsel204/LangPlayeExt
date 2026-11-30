@@ -196,6 +196,25 @@
             </div>
             <p class="help-text">Learn Japanese with the videos you love.</p>
           </div>
+          <fieldset class="optional-tool subtitle-appearance">
+            <legend>Subtitle appearance</legend>
+            <p class="tool-description">Move the subtitle block within the video or make its background transparent.</p>
+            <div class="field">
+              <label for="caption-horizontal">Horizontal position</label>
+              <input id="caption-horizontal" type="range" min="0" max="100" value="50" aria-describedby="caption-horizontal-value">
+              <output id="caption-horizontal-value" for="caption-horizontal">50% from left</output>
+            </div>
+            <div class="field">
+              <label for="caption-vertical">Vertical position</label>
+              <input id="caption-vertical" type="range" min="0" max="100" value="0" aria-describedby="caption-vertical-value">
+              <output id="caption-vertical-value" for="caption-vertical">0% from bottom</output>
+            </div>
+            <div class="field">
+              <label for="caption-opacity">Background opacity</label>
+              <input id="caption-opacity" type="range" min="0" max="100" value="18">
+              <output id="caption-opacity-value" for="caption-opacity">18%</output>
+            </div>
+          </fieldset>
           <fieldset class="optional-tool" id="group-jimaku">
             <legend>Jimaku subtitles <span class="optional-label">Optional</span></legend>
             <p class="tool-description">Find Japanese subtitles for YouTube, Netflix, Prime Video, Disney+, Hulu, Crunchyroll, and Vimeo.</p>

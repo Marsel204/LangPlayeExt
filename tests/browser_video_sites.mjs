@@ -144,7 +144,7 @@ try {
   assert.equal(await run('getComputedStyle(document.getElementById("lp-resume-btn")).backgroundColor'),'rgb(196, 181, 253)');
   await assertCaptionCenteredOnVideo('Study panel open');
   await mkdir(captureDir,{recursive:true});
-  async function capture(name) {if(process.env.LP_SKIP_SCREENSHOTS)return;const {data}=await rpc('Page.captureScreenshot',{format:'png'},page);await writeFile(path.join(captureDir,name),Buffer.from(data,'base64'));}
+  async function capture(name, session = page) {if(process.env.LP_SKIP_SCREENSHOTS)return;const {data}=await rpc('Page.captureScreenshot',{format:'png'},session);await writeFile(path.join(captureDir,name),Buffer.from(data,'base64'));}
   await capture('desktop-study.png');
   await rpc('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'},page);
   await rpc('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'},page);
@@ -198,6 +198,43 @@ try {
   }
   const defaultPosition = await captionBounds();
   await checkPosition(50,0);
+  const optionsValues = () => evaluate(options, '["horizontal","vertical","opacity"].map(name=>document.getElementById("caption-"+name).value)');
+  assert.deepEqual(await optionsValues(), ['50','0','18'], 'Settings show the default appearance');
+  await evaluate(options, `for (const [name,value] of Object.entries({horizontal:22,vertical:65,opacity:0})) {
+    const input = document.getElementById('caption-'+name);
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+  }`);
+  assert.equal(await evaluate(options, 'document.getElementById("caption-vertical-value").textContent'), '65% from bottom');
+  assert.equal(await evaluate(options, 'document.getElementById("settings-save-state").textContent'), 'Unsaved changes');
+  await checkPosition(50,0);
+  await evaluate(options, 'document.getElementById("save-settings-btn").click()');
+  await until(()=>run('document.getElementById("lp-caption-vertical").value==="65"&&document.getElementById("lp-caption-opacity").value==="0"'),'Settings changes reach the open player panel');
+  await checkPosition(22,65);
+  assert.equal(await run('getComputedStyle(document.getElementById("linguaplay-caption-surface")).backgroundColor'),'rgba(0, 0, 0, 0)');
+  assert.equal(await run('document.getElementById("linguaplay-yt-tokens").textContent.includes("日本語")'),true);
+  await evaluate(options, 'document.querySelector(".subtitle-appearance").scrollIntoView({block:"center",behavior:"instant"})');
+  await capture('subtitle-appearance-settings.png', options);
+  await rpc('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false},options);
+  await evaluate(options, 'document.querySelector(".subtitle-appearance").scrollIntoView({block:"center",behavior:"instant"})');
+  assert.equal(await evaluate(options,'document.documentElement.scrollWidth<=innerWidth'),true);
+  await capture('subtitle-appearance-settings-narrow.png', options);
+  await rpc('Emulation.clearDeviceMetricsOverride',{},options);
+  await rpc('Page.reload',{},options);
+  await until(async ()=>(await optionsValues().catch(()=>[])).join(',')==='22,65,0','Settings restore saved appearance on reload');
+  const savedAppearance = () => evaluate(options, 'chrome.storage.local.get(["linguaplay_caption_position","linguaplay_caption_opacity"]).then(res=>[res.linguaplay_caption_position?.horizontal,res.linguaplay_caption_position?.vertical,res.linguaplay_caption_opacity])');
+  const editHorizontal = value => evaluate(options, `const slider = document.getElementById('caption-horizontal'); slider.value = ${value}; slider.dispatchEvent(new Event('input'));`);
+  await editHorizontal(35);
+  await setPosition(22,40,true);
+  await run('document.getElementById("lp-caption-opacity").value=18;document.getElementById("lp-caption-opacity").dispatchEvent(new Event("input"))');
+  await until(async ()=>(await optionsValues()).join(',')==='35,40,18','player changes update untouched Settings sliders while an edit is pending');
+  await evaluate(options, 'document.getElementById("save-settings-btn").click()');
+  await until(async ()=>(await savedAppearance()).join(',')==='35,40,18','saving one axis preserves the newer values from the player');
+  await click('lp-caption-position-reset');
+  await until(async ()=>(await savedAppearance()).join(',')==='50,0,18','player changes saved');
+  await evaluate(options, 'document.getElementById("save-settings-btn").click()');
+  await until(()=>evaluate(options, 'document.getElementById("save-toast").textContent==="Settings saved successfully."'),'unrelated Settings save');
+  assert.deepEqual(await savedAppearance(), [50,0,18], 'Saving Settings preserves newer player changes to untouched appearance fields');
   for(const [horizontal,vertical] of [[0,0],[100,0],[0,100],[100,100],[50,50]]) {
     await setPosition(horizontal,vertical); await checkPosition(horizontal,vertical);
   }
