@@ -4882,14 +4882,14 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
                 </div>
                 <label class="lp-explainer-check">
                   <input type="checkbox" id="lp-explainer-audio-toggle" checked>
-                  <span>Include synthesized ambient chimes</span>
+                  <span>Include TTS voiceover &amp; sound</span>
                 </label>
               </div>
               <div class="lp-explainer-export-row">
                 <button type="button" id="lp-explainer-export-btn" class="linguaplay-btn linguaplay-btn-primary">Download vertical video</button>
                 <button type="button" id="lp-explainer-cancel-export-btn" class="linguaplay-btn linguaplay-btn-secondary" hidden>Cancel</button>
               </div>
-              <p id="lp-explainer-status" class="lp-explainer-status" role="status" aria-live="polite">Built from caption text and synthesized audio — zero source video or audio capture.</p>
+              <p id="lp-explainer-status" class="lp-explainer-status" role="status" aria-live="polite">Built from caption text with TTS voiceover and synthesized sound — zero source video or audio capture.</p>
             </div>
           </div>
         `;
@@ -4912,6 +4912,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       const closeBtn = modal.querySelector('#lp-explainer-close-btn');
 
       let currentScript = null;
+      let currentBaseScript = null;
       let currentSourceInput = null;
       let currentModalContextVersion = -1;
       let currentReadingStyle = 'romaji';
@@ -4924,6 +4925,235 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       let exportController = null;
       let pendingTranslationRefresh = false;
       let lastTriggerEl = null;
+      let narrationVersion = 0;
+      let narrationPromise = null;
+      let narrationTargetScript = null;
+      let narrationController = null;
+      let narrationLoadedForVersion = -1;
+      let narrationLoadedCount = 0;
+      let narrationTotalCount = 0;
+      let pendingPreviewAudioCtx = null;
+      let userInteractedWithPlayback = false;
+      const ttsBufferCache = new Map();
+
+      function createUnlockedAudioContext() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (typeof AudioCtx !== 'function') return null;
+        try {
+          const ctx = new AudioCtx();
+          if (typeof ctx.resume === 'function' && ctx.state === 'suspended') {
+            Promise.resolve(ctx.resume()).catch(() => {});
+          }
+          return ctx;
+        } catch {
+          return null;
+        }
+      }
+
+      function takePendingPreviewAudioCtx() {
+        const ctx = pendingPreviewAudioCtx;
+        pendingPreviewAudioCtx = null;
+        return ctx;
+      }
+
+      function closePendingPreviewAudioCtx() {
+        const ctx = takePendingPreviewAudioCtx();
+        if (ctx) {
+          try { ctx.close?.(); } catch {}
+        }
+      }
+
+      function canDecodeTtsAudio() {
+        return typeof (window.AudioContext || window.webkitAudioContext) === 'function'
+          && typeof chrome !== 'undefined'
+          && typeof chrome.runtime?.sendMessage === 'function';
+      }
+
+      function fetchTtsViaWorker({ lang, text, speed, signal }) {
+        return new Promise((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new Error('Export cancelled.'));
+            return;
+          }
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            reject(new Error('Export cancelled.'));
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+          try {
+            chrome.runtime.sendMessage({ action: 'FETCH_TTS_AUDIO', lang, text, speed }, (response) => {
+              signal?.removeEventListener('abort', onAbort);
+              if (settled) return;
+              settled = true;
+              const err = chrome.runtime.lastError;
+              if (err) {
+                reject(new Error(err.message));
+                return;
+              }
+              if (!response?.success) {
+                reject(new Error(response?.error || 'TTS fetch failed'));
+                return;
+              }
+              resolve(response);
+            });
+          } catch (error) {
+            signal?.removeEventListener('abort', onAbort);
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+          }
+        });
+      }
+
+      function cancelNarrationLoad() {
+        narrationVersion++;
+        narrationPromise = null;
+        narrationTargetScript = null;
+        narrationLoadedForVersion = -1;
+        narrationLoadedCount = 0;
+        narrationTotalCount = 0;
+        if (narrationController) {
+          try { narrationController.abort(); } catch {}
+          narrationController = null;
+        }
+      }
+
+      function startNarrationLoad({ autoStartFromZero = false, decodeContext = null } = {}) {
+        const engine = getExplainerVideoEngine();
+        if (!engine || !currentScript || typeof engine.prepareExplainerNarration !== 'function' || !canDecodeTtsAudio()) {
+          return Promise.resolve(null);
+        }
+        cancelNarrationLoad();
+        const myVersion = narrationVersion;
+        const targetScript = currentBaseScript || currentScript;
+        narrationTargetScript = targetScript;
+        const controller = new AbortController();
+        narrationController = controller;
+        if (statusEl && !exportController) {
+          statusEl.textContent = 'Loading TTS voiceover…';
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ownedDecodeCtx = !decodeContext && typeof AudioCtx === 'function' ? new AudioCtx() : null;
+        const pending = (async () => {
+          try {
+            const res = await engine.prepareExplainerNarration(targetScript, {
+              fetchTts: fetchTtsViaWorker,
+              cache: ttsBufferCache,
+              audioContext: decodeContext || ownedDecodeCtx || undefined,
+              signal: controller.signal,
+            });
+            while (ttsBufferCache.size > 60) {
+              ttsBufferCache.delete(ttsBufferCache.keys().next().value);
+            }
+            if (myVersion !== narrationVersion || controller.signal.aborted) return null;
+            narrationLoadedForVersion = myVersion;
+            narrationLoadedCount = res ? res.loadedCount : 0;
+            narrationTotalCount = res ? res.totalCount : 0;
+            if (res && res.loadedCount > 0) {
+              currentScript = res.script;
+              if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
+              renderSceneButtons();
+              if (!exportController) {
+                const wasPlaying = isPlaying;
+                const keepTime = currentTime;
+                if (wasPlaying) {
+                  const fromStart = autoStartFromZero && !userInteractedWithPlayback;
+                  startPlayback(fromStart ? 0 : Math.min(keepTime, currentScript.duration), { allowRestart: fromStart });
+                } else {
+                  renderAt(Math.min(keepTime, currentScript.duration));
+                }
+                if (statusEl) {
+                  statusEl.textContent = res.loadedCount >= res.totalCount
+                    ? 'TTS voiceover & synthesized sound ready — zero source video or audio capture.'
+                    : 'Partial TTS voiceover & synthesized sound ready — zero source video or audio capture.';
+                }
+              } else {
+                renderAt(Math.min(currentTime, currentScript.duration));
+              }
+            } else {
+              if (!exportController && isPlaying && !rafId) {
+                startPlayback(autoStartFromZero && !userInteractedWithPlayback ? 0 : currentTime, { allowRestart: true });
+              }
+              if (statusEl && !exportController) {
+                statusEl.textContent = 'TTS voiceover unavailable right now — playing synthesized sound only.';
+              }
+            }
+            return res;
+          } catch (err) {
+            if (myVersion === narrationVersion && !controller.signal.aborted && !exportController) {
+              if (isPlaying && !rafId) {
+                startPlayback(autoStartFromZero && !userInteractedWithPlayback ? 0 : currentTime, { allowRestart: true });
+              }
+              if (statusEl) {
+                statusEl.textContent = 'TTS voiceover unavailable right now — playing synthesized sound only.';
+              }
+            }
+            return null;
+          } finally {
+            if (ownedDecodeCtx) {
+              try { ownedDecodeCtx.close?.(); } catch {}
+            }
+            if (narrationController === controller) narrationController = null;
+            if (narrationPromise === pending) narrationPromise = null;
+          }
+        })();
+        narrationPromise = pending;
+        return pending;
+      }
+
+      async function prepareExportNarration(exportScript, exportBaseScript, signal, decodeContext) {
+        if (!canDecodeTtsAudio()) return { script: exportScript, loadedCount: 0, totalCount: 0 };
+        const engine = getExplainerVideoEngine();
+        if (!engine || !exportScript || typeof engine.prepareExplainerNarration !== 'function') {
+          return { script: exportScript, loadedCount: 0, totalCount: 0 };
+        }
+        const checkAbort = () => {
+          if (signal?.aborted) throw new Error('Export cancelled.');
+        };
+        checkAbort();
+
+        // Wait for matching in-flight preview load so we do not duplicate TTS fetches
+        if (narrationPromise && narrationTargetScript === exportBaseScript) {
+          const active = narrationPromise;
+          const previewRes = await new Promise((resolve, reject) => {
+            const onAbort = () => reject(new Error('Export cancelled.'));
+            signal?.addEventListener('abort', onAbort, { once: true });
+            Promise.resolve(active).then(
+              (val) => { signal?.removeEventListener('abort', onAbort); resolve(val); },
+              (err) => { signal?.removeEventListener('abort', onAbort); reject(err); }
+            );
+          });
+          checkAbort();
+          if (previewRes && previewRes.loadedCount >= previewRes.totalCount && previewRes.totalCount > 0) {
+            return previewRes;
+          }
+        } else if (
+          narrationLoadedForVersion === narrationVersion &&
+          narrationTargetScript === exportBaseScript &&
+          narrationTotalCount > 0 &&
+          narrationLoadedCount >= narrationTotalCount &&
+          Array.isArray(currentScript?.narration) &&
+          currentScript.narration.length === narrationLoadedCount
+        ) {
+          return { script: currentScript, loadedCount: narrationLoadedCount, totalCount: narrationTotalCount };
+        }
+
+        // Complete or retry missing cues against the unpadded base script
+        const prep = await engine.prepareExplainerNarration(exportBaseScript, {
+          fetchTts: fetchTtsViaWorker,
+          cache: ttsBufferCache,
+          audioContext: decodeContext || undefined,
+          signal,
+        });
+        while (ttsBufferCache.size > 60) {
+          ttsBufferCache.delete(ttsBufferCache.keys().next().value);
+        }
+        checkAbort();
+        return prep || { script: exportScript, loadedCount: 0, totalCount: 0 };
+      }
 
       function formatClock(sec) {
         const s = Math.max(0, Math.floor(sec || 0));
@@ -4944,6 +5174,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         }
         isPlaying = false;
         stopPreviewAudio();
+        closePendingPreviewAudioCtx();
         if (playBtn) playBtn.textContent = 'Play';
       }
 
@@ -4966,12 +5197,14 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         }
       }
 
-      function startPlayback(fromTime = currentTime, { allowRestart = true } = {}) {
+      function startPlayback(fromTime = currentTime, { allowRestart = true, audioContext = null } = {}) {
         const engine = getExplainerVideoEngine();
         if (!engine || !currentScript) return;
+        const unlockedCtx = audioContext || takePendingPreviewAudioCtx();
         stopPlaybackLoop();
         const atEnd = fromTime >= currentScript.duration - 0.05;
         if (atEnd && !allowRestart) {
+          if (unlockedCtx) { try { unlockedCtx.close?.(); } catch {} }
           renderAt(currentScript.duration);
           return;
         }
@@ -4983,8 +5216,18 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         if (playBtn) playBtn.textContent = 'Pause';
         if (audioToggle?.checked) {
           try {
-            previewAudio = engine.startExplainerAudio(currentScript, { toSpeakers: true, toStream: false, startOffset: startAt });
-          } catch { previewAudio = null; }
+            previewAudio = engine.startExplainerAudio(currentScript, {
+              toSpeakers: true,
+              toStream: false,
+              startOffset: startAt,
+              ...(unlockedCtx ? { audioContext: unlockedCtx } : {}),
+            });
+          } catch {
+            if (unlockedCtx) { try { unlockedCtx.close?.(); } catch {} }
+            previewAudio = null;
+          }
+        } else if (unlockedCtx) {
+          try { unlockedCtx.close?.(); } catch {}
         }
         function tick() {
           if (!isPlaying || !currentScript) return;
@@ -5023,6 +5266,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
           btn.textContent = `${idx + 1}. ${sc.label}`;
           btn.setAttribute('aria-pressed', idx === 0 ? 'true' : 'false');
           btn.addEventListener('click', () => {
+            userInteractedWithPlayback = true;
             if (isPlaying) startPlayback(sc.start + 0.05);
             else renderAt(sc.start + 0.05);
           });
@@ -5030,20 +5274,36 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         });
       }
 
-      function applyScript(readingStyle) {
+      function applyScript(readingStyle, { preservePendingOpen = false } = {}) {
         const engine = getExplainerVideoEngine();
         if (!engine || !currentSourceInput) return;
+        const willLoadTts = !!audioToggle?.checked && canDecodeTtsAudio() && typeof engine.prepareExplainerNarration === 'function';
+        const waitingOnOpeningTts = preservePendingOpen && isPlaying && !rafId && !userInteractedWithPlayback && willLoadTts;
+        const preservedCtx = waitingOnOpeningTts ? takePendingPreviewAudioCtx() : null;
         const wasPlaying = isPlaying;
         const keepTime = currentTime;
         currentReadingStyle = readingStyle;
         stopPlaybackLoop();
-        currentScript = engine.buildExplainerScript({ ...currentSourceInput, readingStyle });
+        cancelNarrationLoad();
+        currentBaseScript = engine.buildExplainerScript({ ...currentSourceInput, readingStyle });
+        currentScript = currentBaseScript;
         if (romajiBtn) romajiBtn.setAttribute('aria-pressed', readingStyle === 'romaji' ? 'true' : 'false');
         if (furiganaBtn) furiganaBtn.setAttribute('aria-pressed', readingStyle === 'furigana' ? 'true' : 'false');
         if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
         renderSceneButtons();
+        if (waitingOnOpeningTts) {
+          pendingPreviewAudioCtx = preservedCtx || createUnlockedAudioContext();
+          isPlaying = true;
+          if (playBtn) playBtn.textContent = 'Pause';
+          renderAt(0);
+          startNarrationLoad({ autoStartFromZero: true });
+          return;
+        }
         if (wasPlaying) startPlayback(Math.min(keepTime, currentScript.duration), { allowRestart: false });
         else renderAt(Math.min(keepTime, currentScript.duration));
+        if (willLoadTts) {
+          startNarrationLoad({ autoStartFromZero: false });
+        }
       }
 
       syncExplainerTranslation = function onTranslationReady(sentence, version, translation) {
@@ -5055,7 +5315,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
           pendingTranslationRefresh = true;
         } else {
           pendingTranslationRefresh = false;
-          applyScript(currentReadingStyle);
+          applyScript(currentReadingStyle, { preservePendingOpen: true });
         }
       };
 
@@ -5112,12 +5372,16 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
 
       closeExplainerVideo = function closeExplainer() {
         stopPlaybackLoop();
+        cancelNarrationLoad();
         pendingTranslationRefresh = false;
         if (exportController) {
           try { exportController.abort(); } catch {}
           exportController = null;
         }
         if (exportBtn) { exportBtn.disabled = false; exportBtn.textContent = 'Download vertical video'; }
+        if (romajiBtn) romajiBtn.disabled = false;
+        if (furiganaBtn) furiganaBtn.disabled = false;
+        if (audioToggle) audioToggle.disabled = false;
         if (cancelExportBtn) cancelExportBtn.hidden = true;
         if (modal && !modal.classList.contains('hidden')) {
           modal.classList.add('hidden');
@@ -5136,16 +5400,21 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         const mountRoot = document.fullscreenElement || document.body;
         if (modal.parentNode !== mountRoot) mountRoot.appendChild(modal);
 
+        stopPlaybackLoop();
+        cancelNarrationLoad();
+        userInteractedWithPlayback = false;
         currentSourceInput = sourceInput;
         currentModalContextVersion = drawerContextVersion;
         currentTime = 0;
         const initialStyle = readingMode === 'furigana' ? 'furigana' : 'romaji';
         currentReadingStyle = initialStyle;
-        currentScript = engine.buildExplainerScript({ ...sourceInput, readingStyle: initialStyle });
-        if (romajiBtn) romajiBtn.setAttribute('aria-pressed', initialStyle === 'romaji' ? 'true' : 'false');
-        if (furiganaBtn) furiganaBtn.setAttribute('aria-pressed', initialStyle === 'furigana' ? 'true' : 'false');
+        currentBaseScript = engine.buildExplainerScript({ ...sourceInput, readingStyle: initialStyle });
+        currentScript = currentBaseScript;
+        if (romajiBtn) { romajiBtn.disabled = false; romajiBtn.setAttribute('aria-pressed', initialStyle === 'romaji' ? 'true' : 'false'); }
+        if (furiganaBtn) { furiganaBtn.disabled = false; furiganaBtn.setAttribute('aria-pressed', initialStyle === 'furigana' ? 'true' : 'false'); }
+        if (audioToggle) audioToggle.disabled = false;
         if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
-        if (statusEl) statusEl.textContent = 'Built from caption text and synthesized audio — zero source video or audio capture.';
+        if (statusEl) statusEl.textContent = 'Built from caption text with TTS voiceover and synthesized sound — zero source video or audio capture.';
         if (exportBtn) { exportBtn.disabled = false; exportBtn.textContent = 'Download vertical video'; }
         if (cancelExportBtn) cancelExportBtn.hidden = true;
         renderSceneButtons();
@@ -5154,22 +5423,57 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         closeBtn?.focus({ preventScroll: true });
 
         const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        if (reduceMotion) renderAt(currentScript.scenes[2]?.start + 0.8 || 0);
-        else startPlayback(0);
+        const willLoadTts = !!audioToggle?.checked && canDecodeTtsAudio() && typeof engine.prepareExplainerNarration === 'function';
+        if (reduceMotion) {
+          renderAt(currentScript.scenes[2]?.start + 0.8 || 0);
+          if (willLoadTts) startNarrationLoad({ autoStartFromZero: false });
+        } else if (willLoadTts) {
+          // Unlock Web Audio synchronously inside the opening click, then start from 0:00 once TTS is ready
+          pendingPreviewAudioCtx = createUnlockedAudioContext();
+          isPlaying = true;
+          if (playBtn) playBtn.textContent = 'Pause';
+          renderAt(0);
+          startNarrationLoad({ autoStartFromZero: true });
+        } else {
+          startPlayback(0);
+        }
       };
 
       playBtn?.addEventListener('click', () => {
+        userInteractedWithPlayback = true;
         if (isPlaying) stopPlaybackLoop();
         else startPlayback(currentTime);
       });
-      replayBtn?.addEventListener('click', () => startPlayback(0));
+      replayBtn?.addEventListener('click', () => {
+        userInteractedWithPlayback = false;
+        startPlayback(0);
+      });
       scrubEl?.addEventListener('input', () => {
         if (!currentScript) return;
+        userInteractedWithPlayback = true;
         seekTo((Number(scrubEl.value) / 1000) * currentScript.duration);
       });
-      romajiBtn?.addEventListener('click', () => applyScript('romaji'));
-      furiganaBtn?.addEventListener('click', () => applyScript('furigana'));
+      romajiBtn?.addEventListener('click', () => {
+        if (exportController) return;
+        userInteractedWithPlayback = true;
+        applyScript('romaji');
+      });
+      furiganaBtn?.addEventListener('click', () => {
+        if (exportController) return;
+        userInteractedWithPlayback = true;
+        applyScript('furigana');
+      });
       audioToggle?.addEventListener('change', () => {
+        if (exportController) return;
+        if (!audioToggle.checked) {
+          closePendingPreviewAudioCtx();
+          if (isPlaying && !rafId) startPlayback(currentTime);
+          else if (isPlaying) startPlayback(currentTime);
+          return;
+        }
+        if ((!currentScript?.narration || !currentScript.narration.length)) {
+          startNarrationLoad({ autoStartFromZero: false });
+        }
         if (isPlaying) startPlayback(currentTime);
       });
       closeBtn?.addEventListener('click', closeExplainerVideo);
@@ -5181,25 +5485,56 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         const engine = getExplainerVideoEngine();
         if (!engine || !currentScript || exportController) return;
         stopPlaybackLoop();
+        let exportScript = currentScript;
+        const exportBaseScript = currentBaseScript || currentScript;
+        let exportLoadedCount = 0;
+        let exportTotalCount = 0;
+        const withAudio = !!audioToggle?.checked;
+        let exportAudioCtx = withAudio ? createUnlockedAudioContext() : null;
+        let handedOffAudioCtx = false;
         const controller = new AbortController();
         exportController = controller;
         exportBtn.disabled = true;
-        exportBtn.textContent = 'Rendering 0%…';
+        exportBtn.textContent = 'Preparing audio…';
+        if (romajiBtn) romajiBtn.disabled = true;
+        if (furiganaBtn) furiganaBtn.disabled = true;
+        if (audioToggle) audioToggle.disabled = true;
         if (cancelExportBtn) {
           cancelExportBtn.hidden = false;
           cancelExportBtn.focus({ preventScroll: true });
         }
-        if (statusEl) statusEl.textContent = 'Recording 9:16 vertical video in real time…';
+        if (statusEl) statusEl.textContent = withAudio ? 'Preparing TTS voiceover & audio…' : 'Recording 9:16 vertical video in real time…';
 
         try {
-          const result = await engine.exportExplainerVideo(currentScript, {
-            withAudio: !!audioToggle?.checked,
+          if (withAudio) {
+            const prep = await prepareExportNarration(exportScript, exportBaseScript, controller.signal, exportAudioCtx);
+            if (controller.signal.aborted || exportController !== controller) throw new Error('Export cancelled.');
+            exportLoadedCount = prep.loadedCount || 0;
+            exportTotalCount = prep.totalCount || 0;
+            if (exportLoadedCount > 0 && prep.script) {
+              exportScript = prep.script;
+              if (exportScript.sentence === currentScript?.sentence && exportScript.readingStyle === currentScript?.readingStyle) {
+                currentScript = exportScript;
+                narrationLoadedForVersion = narrationVersion;
+                narrationLoadedCount = exportLoadedCount;
+                narrationTotalCount = exportTotalCount;
+                if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
+                renderSceneButtons();
+              }
+            }
+          }
+          exportBtn.textContent = 'Rendering 0%…';
+          if (statusEl) statusEl.textContent = 'Recording 9:16 vertical video in real time…';
+          handedOffAudioCtx = true;
+          const result = await engine.exportExplainerVideo(exportScript, {
+            withAudio,
+            audioContext: exportAudioCtx || undefined,
             signal: controller.signal,
             onProgress(fraction) {
               if (exportController !== controller) return;
               const pct = Math.min(100, Math.round(fraction * 100));
               exportBtn.textContent = `Rendering ${pct}%…`;
-              renderAt(fraction * currentScript.duration);
+              if (exportScript === currentScript) renderAt(fraction * exportScript.duration);
             },
           });
           if (exportController !== controller) return;
@@ -5214,7 +5549,12 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
           setTimeout(() => URL.revokeObjectURL(url), 4000);
           if (statusEl) {
             const kb = Math.max(1, Math.round(result.blob.size / 1024));
-            statusEl.textContent = `Saved ${result.filename} (${result.width}×${result.height}, ${kb} KB).`;
+            let suffix = '';
+            if (withAudio && exportTotalCount > 0) {
+              if (exportLoadedCount === 0) suffix = ' — TTS unavailable, synthesized sound only';
+              else if (exportLoadedCount < exportTotalCount) suffix = ` — partial TTS (${exportLoadedCount}/${exportTotalCount} cues)`;
+            }
+            statusEl.textContent = `Saved ${result.filename} (${result.width}×${result.height}, ${kb} KB${suffix}).`;
           }
         } catch (err) {
           if (exportController !== controller) return;
@@ -5224,11 +5564,17 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
               : `Export failed: ${err?.message || 'Unknown error'}`;
           }
         } finally {
+          if (!handedOffAudioCtx && exportAudioCtx) {
+            try { exportAudioCtx.close?.(); } catch {}
+          }
           if (exportController !== controller) return;
           const focusWasCancel = document.activeElement === cancelExportBtn || !modal.contains(document.activeElement);
           exportController = null;
           exportBtn.disabled = false;
           exportBtn.textContent = 'Download vertical video';
+          if (romajiBtn) romajiBtn.disabled = false;
+          if (furiganaBtn) furiganaBtn.disabled = false;
+          if (audioToggle) audioToggle.disabled = false;
           if (cancelExportBtn) cancelExportBtn.hidden = true;
           if (pendingTranslationRefresh && !modal.classList.contains('hidden')) {
             pendingTranslationRefresh = false;

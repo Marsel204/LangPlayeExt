@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const grammar = require('../js/grammar-patterns.js');
 const explainer = require('../js/explainer-video.js');
-const { create, flush } = require('./perf/lib/shipped');
+const { create, flush, storage } = require('./perf/lib/shipped');
+const { background } = require('./perf/lib/worker-fixture');
 
 const root = path.resolve(__dirname, '..');
 
@@ -486,4 +487,737 @@ test('stale cancelled export cannot overwrite a newer export, and deferred trans
   assert.equal(exportBtn.disabled, false);
   assert.equal(cancelBtn.hidden, true);
   assert.equal(lastBuiltScript.finale.translation, 'Deferred translation arrived');
+});
+
+test('buildTtsCueSpecs keeps English TTS free of Japanese characters and prepares aligned narration', async () => {
+  const script = explainer.buildExplainerScript({
+    sentence: 'でもこの感情の止ませ方は',
+    translation: 'But how to stop this feeling',
+    tokens: [
+      { surface: '感情', baseForm: '感情', romaji: 'kanjou', furigana: 'かんじょう', meaning: 'emotion; feeling', status: 'learning', start: 4, end: 6 },
+      { surface: '止ませ', baseForm: '止ます', romaji: 'yamase', furigana: 'やませ', meaning: 'to cease', status: 'new', start: 7, end: 10 },
+    ],
+    grammarMatches: [],
+  });
+
+  const cues = explainer.buildTtsCueSpecs(script);
+  assert.ok(cues.some(c => c.id === 'hook-sentence' && c.lang === 'ja' && c.text === 'でもこの感情の止ませ方は'));
+  assert.ok(cues.some(c => c.id === 'recap-sentence' && c.lang === 'ja' && c.text === 'でもこの感情の止ませ方は'));
+  assert.ok(cues.some(c => c.id === 'recap-en' && c.lang === 'en' && c.text.includes('But how to stop this feeling')));
+  for (const cue of cues) {
+    if (cue.lang === 'en') {
+      assert.equal(/[\u3040-\u30ff\u3400-\u9fff]/.test(cue.text), false, `English cue should not contain Japanese text: ${cue.text}`);
+    }
+  }
+
+  const fetched = [];
+  const fakeAudioCtx = {
+    async decodeAudioData(buf) {
+      const len = Math.max(100, buf.byteLength);
+      const samples = new Float32Array(len).fill(0.25);
+      return {
+        duration: 1.5,
+        length: len,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => samples,
+      };
+    },
+    createBuffer(channels, length, sampleRate) {
+      const chData = Array.from({ length: channels }, () => new Float32Array(length));
+      return {
+        duration: length / sampleRate,
+        length,
+        numberOfChannels: channels,
+        sampleRate,
+        getChannelData: ch => chData[ch],
+      };
+    },
+    close() {},
+  };
+
+  const result = await explainer.prepareExplainerNarration(script, {
+    audioContext: fakeAudioCtx,
+    fetchTts: async ({ lang, text, speed }) => {
+      fetched.push({ lang, text, speed });
+      return { chunks: [Buffer.from('dummy-mp3-bytes').toString('base64')] };
+    },
+  });
+
+  assert.equal(result.loadedCount, cues.length);
+  // hook-sentence & recap-sentence share text/lang/speed so they must only be fetched once
+  const sentenceFetches = fetched.filter(f => f.text === 'でもこの感情の止ませ方は');
+  assert.equal(sentenceFetches.length, 1);
+  assert.ok(Array.isArray(result.script.narration) && result.script.narration.length === cues.length);
+  assert.ok(Array.isArray(result.script.vocabTimings) && result.script.vocabTimings.length === script.vocab.length);
+  for (let i = 1; i < result.script.narration.length; i++) {
+    const prev = result.script.narration[i - 1];
+    const curr = result.script.narration[i];
+    assert.ok(curr.start >= prev.start + prev.duration - 0.001, `narration cues must not overlap: ${prev.id} vs ${curr.id}`);
+  }
+});
+
+test('startExplainerAudio resumes suspended AudioContext and schedules TTS buffers with seek offset', () => {
+  const origAC = globalThis.AudioContext;
+  const startedSources = [];
+  let resumed = 0;
+
+  globalThis.AudioContext = class {
+    constructor() {
+      this.currentTime = 10;
+      this.state = 'suspended';
+      this.destination = {};
+    }
+    resume() { resumed++; this.state = 'running'; return Promise.resolve(); }
+    createGain() {
+      return {
+        gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect() {},
+      };
+    }
+    createOscillator() {
+      return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} };
+    }
+    createBufferSource() {
+      const src = { buffer: null, connect() {}, start(when, offset = 0) { startedSources.push({ when, offset, buffer: src.buffer }); }, stop() {} };
+      return src;
+    }
+    close() {}
+  };
+
+  try {
+    const base = explainer.buildExplainerScript({ sentence: '猫がいる', translation: 'There is a cat.' });
+    const fakeBufA = { duration: 2.0, length: 48000, numberOfChannels: 1, sampleRate: 24000 };
+    const fakeBufB = { duration: 1.5, length: 36000, numberOfChannels: 1, sampleRate: 24000 };
+    const script = {
+      ...base,
+      narration: [
+        { id: 'cue-a', start: 0.25, duration: 2.0, buffer: fakeBufA },
+        { id: 'cue-b', start: 3.5, duration: 1.5, buffer: fakeBufB },
+      ],
+    };
+
+    // Seek to 1.0s (mid-cue-a and before cue-b)
+    const handle = explainer.startExplainerAudio(script, { startOffset: 1.0, toSpeakers: true, toStream: false });
+    assert.equal(resumed, 1, 'startExplainerAudio must resume a suspended AudioContext');
+    assert.equal(startedSources.length, 2);
+    assert.ok(Math.abs(startedSources[0].offset - 0.75) < 0.001, 'mid-cue seek must start at clip offset 0.75s');
+    assert.ok(startedSources[1].when > startedSources[0].when, 'later cue must schedule after baseTime');
+    handle.stop();
+  } finally {
+    globalThis.AudioContext = origAC;
+  }
+});
+
+test('background FETCH_TTS_AUDIO validates sender, rotates 429 clients, chunks long text, and caches', async () => {
+  const s = storage({});
+  const worker = background(s);
+  const fetchCalls = [];
+  worker.sandbox.fetch = async (url) => {
+    fetchCalls.push(String(url));
+    const u = new URL(String(url));
+    if (u.searchParams.get('client') === 'gtx') {
+      return { ok: false, status: 429, headers: { get: () => '60' } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'audio/mpeg' },
+      arrayBuffer: async () => new Uint8Array([0xff, 0xf3, 0x84, 0xc4]).buffer,
+    };
+  };
+
+  // Untrusted sender rejected
+  const untrusted = await worker.request(
+    { action: 'FETCH_TTS_AUDIO', lang: 'ja', text: '猫' },
+    { id: 'fixture-extension', url: 'https://evil.example.com/' }
+  );
+  assert.equal(untrusted.success, false);
+
+  // Invalid language rejected
+  const badLang = await worker.request({ action: 'FETCH_TTS_AUDIO', lang: 'fr', text: 'bonjour' });
+  assert.equal(badLang.success, false);
+
+  // Valid request rotates past 429 gtx -> tw-ob and returns base64 chunk
+  const okRes = await worker.request({ action: 'FETCH_TTS_AUDIO', lang: 'ja', text: 'でもこの感情の止ませ方は', speed: 0.95 });
+  assert.equal(okRes.success, true);
+  assert.equal(okRes.mimeType, 'audio/mpeg');
+  assert.deepEqual([...okRes.chunks], [Buffer.from([0xff, 0xf3, 0x84, 0xc4]).toString('base64')]);
+  assert.equal(fetchCalls.length, 2);
+  assert.ok(fetchCalls[0].includes('client=gtx') && fetchCalls[1].includes('client=tw-ob'));
+
+  // Repeat identical request hits cache (zero additional fetch calls)
+  const cachedRes = await worker.request({ action: 'FETCH_TTS_AUDIO', lang: 'ja', text: 'でもこの感情の止ませ方は', speed: 0.95 });
+  assert.equal(cachedRes.success, true);
+  assert.equal(fetchCalls.length, 2);
+
+  // Long text >180 chars splits into multiple chunks
+  const longText = 'This is a very long English explanation sentence. '.repeat(6).trim();
+  const multi = await worker.request({ action: 'FETCH_TTS_AUDIO', lang: 'en', text: longText });
+  assert.equal(multi.success, true);
+  assert.ok(multi.chunks.length >= 2, `expected >= 2 TTS chunks, got ${multi.chunks.length}`);
+});
+
+test('content modal requests FETCH_TTS_AUDIO when AudioContext is available and exports narrated script', async () => {
+  const ttsMessages = [];
+  let exportedScript = null;
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: async () => [[['There is a cat.', '猫がいる']]],
+        });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        ttsMessages.push(req);
+        return { success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('mock-audio').toString('base64')] };
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'running'; this.destination = {}; }
+    resume() { return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.2,
+        length: 28800,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(28800).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio() { return { stream: null, stop() {} }; },
+    async exportExplainerVideo(script) {
+      exportedScript = script;
+      return {
+        blob: new Blob([new Uint8Array(2048)], { type: 'video/mp4' }),
+        mimeType: 'video/mp4',
+        extension: 'mp4',
+        filename: 'langplay-explainer-test.mp4',
+        width: 720,
+        height: 1280,
+        duration: script.duration,
+      };
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  h.sandbox.URL.createObjectURL = () => 'blob:mock';
+  h.sandbox.URL.revokeObjectURL = () => {};
+  h.sandbox.Blob = Blob;
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  h.select('猫', '猫がいる');
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush(16);
+
+  assert.ok(ttsMessages.some(m => m.lang === 'ja' && m.text === '猫がいる'), 'expected Japanese TTS request on modal open');
+  assert.ok(ttsMessages.some(m => m.lang === 'en'), 'expected English TTS request on modal open');
+
+  await h.click('lp-explainer-export-btn');
+  await flush(16);
+  assert.ok(exportedScript && Array.isArray(exportedScript.narration) && exportedScript.narration.length >= 4, 'exported script must contain decoded TTS narration cues');
+});
+
+test('cleanEnglishTts preserves intra-word apostrophes in contractions like can\'t', () => {
+  const script = explainer.buildExplainerScript({
+    sentence: '行けない',
+    translation: "I can't go today, it's too late",
+    tokens: [{ surface: '行けない', baseForm: '行く', romaji: 'ikenai', furigana: 'いけない', meaning: "can't go", start: 0, end: 4 }],
+  });
+  const cues = explainer.buildTtsCueSpecs(script);
+  const recap = cues.find(c => c.id === 'recap-en');
+  assert.ok(recap && recap.text.includes("I can't go") && recap.text.includes("it's too late"), `unexpected recap text: ${recap?.text}`);
+});
+
+test('delayed TTS opening starts playback from zero once narration resolves, and partial export retries missing cues', async () => {
+  const pendingTtsResolvers = [];
+  let failEnglishFirst = true;
+  let exportedScript = null;
+  const startedOffsets = [];
+  let unlockedCtxPassed = false;
+
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: async () => [[['There is a cat.', '猫がいる']]],
+        });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        if (req.lang === 'en' && failEnglishFirst) {
+          return Promise.resolve({ success: false, error: 'transient English TTS failure' });
+        }
+        return new Promise(resolve => {
+          pendingTtsResolvers.push({ req, resolve });
+        });
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'suspended'; this.destination = {}; }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.4,
+        length: 33600,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(33600).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio(_script, opts = {}) {
+      startedOffsets.push(opts.startOffset);
+      if (opts.audioContext) unlockedCtxPassed = true;
+      return { stream: null, stop() {} };
+    },
+    async exportExplainerVideo(script) {
+      exportedScript = script;
+      return {
+        blob: new Blob([new Uint8Array(2048)], { type: 'video/mp4' }),
+        mimeType: 'video/mp4',
+        extension: 'mp4',
+        filename: 'langplay-explainer-test.mp4',
+        width: 720,
+        height: 1280,
+        duration: script.duration,
+      };
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  h.sandbox.URL.createObjectURL = () => 'blob:mock';
+  h.sandbox.URL.revokeObjectURL = () => {};
+  h.sandbox.Blob = Blob;
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  h.select('猫', '猫がいる');
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush();
+
+  // Playback must wait at 0 while opening TTS is pending, not start at 0 without narration
+  assert.equal(startedOffsets.length, 0, 'opening playback must wait for TTS narration rather than starting silent');
+
+  // Resolve Japanese TTS cues across concurrency batches (English failed transiently on first pass)
+  for (let round = 0; round < 6 && startedOffsets.length === 0; round++) {
+    while (pendingTtsResolvers.length) {
+      pendingTtsResolvers.shift().resolve({
+        success: true,
+        mimeType: 'audio/mpeg',
+        chunks: [Buffer.from('ja-audio').toString('base64')],
+      });
+    }
+    await flush(8);
+  }
+
+  assert.deepEqual(startedOffsets, [0], 'playback must start from 0 once narration settles');
+  assert.equal(unlockedCtxPassed, true, 'playback must reuse the AudioContext unlocked on click');
+
+  // Now export with English TTS recovered: must retry missing English cues instead of treating partial narration as complete
+  failEnglishFirst = false;
+  await h.click('lp-explainer-export-btn');
+  await flush(8);
+  for (let round = 0; round < 6 && !exportedScript; round++) {
+    while (pendingTtsResolvers.length) {
+      pendingTtsResolvers.shift().resolve({
+        success: true,
+        mimeType: 'audio/mpeg',
+        chunks: [Buffer.from('en-audio').toString('base64')],
+      });
+    }
+    await flush(8);
+  }
+
+  assert.ok(exportedScript, 'export must complete');
+  assert.ok(exportedScript.narration.some(c => c.lang === 'ja'), 'export must include cached Japanese cues');
+  assert.ok(exportedScript.narration.some(c => c.lang === 'en'), 'export must retry and include missing English cues');
+  const statusText = h.document.getElementById('lp-explainer-status').textContent;
+  assert.ok(statusText.startsWith('Saved ') && !statusText.includes('partial TTS'), `unexpected status: ${statusText}`);
+});
+
+test('export disables style toggles, isolates its script snapshot, and reports partial TTS gaps on save', async () => {
+  const pendingTtsResolvers = [];
+  let exportedScript = null;
+
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: async () => [[['There is a cat.', '猫がいる']]],
+        });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        if (req.lang === 'en') return Promise.resolve({ success: false, error: 'offline' });
+        return new Promise(resolve => { pendingTtsResolvers.push({ req, resolve }); });
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'running'; this.destination = {}; }
+    resume() { return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.2,
+        length: 28800,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(28800).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio() { return { stream: null, stop() {} }; },
+    async exportExplainerVideo(script) {
+      exportedScript = script;
+      return {
+        blob: new Blob([new Uint8Array(2048)], { type: 'video/mp4' }),
+        mimeType: 'video/mp4',
+        extension: 'mp4',
+        filename: 'langplay-explainer-test.mp4',
+        width: 720,
+        height: 1280,
+        duration: script.duration,
+      };
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  h.sandbox.URL.createObjectURL = () => 'blob:mock';
+  h.sandbox.URL.revokeObjectURL = () => {};
+  h.sandbox.Blob = Blob;
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  h.select('猫', '猫がいる');
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush();
+
+  // Start export while TTS is still pending, and try switching to the opposite reading style mid-export
+  const furiganaBtn = h.document.getElementById('lp-explainer-reading-furigana');
+  const romajiBtn = h.document.getElementById('lp-explainer-reading-romaji');
+  const initialStyle = furiganaBtn.getAttribute('aria-pressed') === 'true' ? 'furigana' : 'romaji';
+  const otherBtn = initialStyle === 'furigana' ? romajiBtn : furiganaBtn;
+  await h.click('lp-explainer-export-btn');
+  assert.equal(otherBtn.disabled, true, 'reading style buttons must disable during export');
+  await h.click(otherBtn.id);
+
+  for (let round = 0; round < 6 && !exportedScript; round++) {
+    while (pendingTtsResolvers.length) {
+      pendingTtsResolvers.shift().resolve({
+        success: true,
+        mimeType: 'audio/mpeg',
+        chunks: [Buffer.from('ja-audio').toString('base64')],
+      });
+    }
+    await flush(8);
+  }
+
+  assert.ok(exportedScript && exportedScript.readingStyle === initialStyle, 'mid-export click must not mutate export script');
+  assert.ok(exportedScript.narration.some(c => c.lang === 'ja'), 'export must preserve Japanese narration');
+  assert.equal(otherBtn.disabled, false, 'reading style buttons must re-enable after export');
+  const statusText = h.document.getElementById('lp-explainer-status').textContent;
+  assert.ok(statusText.includes('partial TTS'), `expected partial TTS warning in save status, got: ${statusText}`);
+});
+
+test('S1/S6/S7: translation during pending opening preserves wait-at-zero, cancel keeps preview narration, and repeat exports keep identical duration', async () => {
+  const translateResolvers = [];
+  const pendingTts = [];
+  let failEnglish = true;
+  const startedOffsets = [];
+  const startedScripts = [];
+  let unlockedCount = 0;
+  const exportedDurations = [];
+  const exportedScripts = [];
+  let exportRejectNext = false;
+
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return new Promise(resolve => { translateResolvers.push({ url: c.url, resolve }); });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        if (req.lang === 'en' && failEnglish) return Promise.resolve({ success: false, error: 'offline' });
+        return new Promise(resolve => { pendingTts.push({ req, resolve }); });
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'suspended'; this.destination = {}; }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.5,
+        length: 36000,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(36000).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio(script, opts = {}) {
+      startedOffsets.push(opts.startOffset);
+      startedScripts.push(script);
+      if (opts.audioContext) unlockedCount++;
+      return { stream: null, stop() {} };
+    },
+    async exportExplainerVideo(script, opts = {}) {
+      if (exportRejectNext) {
+        exportRejectNext = false;
+        throw new Error('Export cancelled.');
+      }
+      if (opts.signal?.aborted) throw new Error('Export cancelled.');
+      exportedDurations.push(script.duration);
+      exportedScripts.push(script);
+      return {
+        blob: new Blob([new Uint8Array(2048)], { type: 'video/mp4' }),
+        mimeType: 'video/mp4',
+        extension: 'mp4',
+        filename: 'langplay-explainer-test.mp4',
+        width: 720,
+        height: 1280,
+        duration: script.duration,
+      };
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  h.sandbox.URL.createObjectURL = () => 'blob:mock';
+  h.sandbox.URL.revokeObjectURL = () => {};
+  h.sandbox.Blob = Blob;
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  // Open modal while both sentence translation and opening TTS are pending
+  h.select('猫', '猫がいる');
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush();
+  assert.equal(startedOffsets.length, 0, 'opening must wait at 0 before TTS resolves');
+
+  // S1: translation arrives mid-open while TTS is still pending -> must stay at 0 with preserved unlocked context
+  for (const item of translateResolvers) {
+    const isSentence = decodeURIComponent(item.url).includes('猫がいる');
+    item.resolve({
+      ok: true, status: 200,
+      json: async () => [[[isSentence ? 'A cat is here' : 'cat']]],
+    });
+  }
+  await h.worker.drain();
+  await flush();
+  assert.equal(startedOffsets.length, 0, 'S1: translation refresh while opening TTS is pending must not start silent playback');
+
+  // Resolve opening Japanese TTS cues (English fails) -> playback starts from 0 with unlocked context
+  for (let r = 0; r < 6 && startedOffsets.length === 0; r++) {
+    while (pendingTts.length) {
+      pendingTts.shift().resolve({ success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('ja').toString('base64')] });
+    }
+    await flush(8);
+  }
+  assert.deepEqual(startedOffsets, [0], 'S1: playback must start from 0 once TTS resolves after translation refresh');
+  assert.equal(unlockedCount, 1, 'S1: unlocked AudioContext must survive translation refresh');
+
+  // Pause, start export retry (with English now available), then cancel during retry -> S6: preview must keep Japanese narration
+  await h.click('lp-explainer-play-btn');
+  failEnglish = false;
+  await h.click('lp-explainer-export-btn');
+  await flush(4);
+  await h.click('lp-explainer-cancel-export-btn');
+  pendingTts.length = 0;
+  await flush(8);
+  await h.click('lp-explainer-play-btn');
+  assert.ok(startedScripts.at(-1).narration.some(c => c.lang === 'ja'), 'S6: cancelling export retry must preserve preview Japanese narration');
+  await h.click('lp-explainer-play-btn'); // pause
+
+  // S7: run two consecutive full exports -> durations must be identical (no timeline drift/padding growth)
+  await h.click('lp-explainer-export-btn');
+  for (let r = 0; r < 6 && exportedDurations.length < 1; r++) {
+    while (pendingTts.length) {
+      pendingTts.shift().resolve({ success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('en').toString('base64')] });
+    }
+    await flush(8);
+  }
+  await h.click('lp-explainer-export-btn');
+  for (let r = 0; r < 6 && exportedDurations.length < 2; r++) {
+    while (pendingTts.length) {
+      pendingTts.shift().resolve({ success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('en').toString('base64')] });
+    }
+    await flush(8);
+  }
+  assert.equal(exportedDurations.length, 2);
+  assert.equal(exportedDurations[0], exportedDurations[1], 'S7: repeated exports must not lengthen duration');
+  assert.ok(exportedScripts[0].narration.some(c => c.lang === 'ja') && exportedScripts[0].narration.some(c => c.lang === 'en'));
+  assert.equal(exportedScripts[0].narration.length, exportedScripts[1].narration.length);
+});
+
+test('S6/S8: partial preview narration finishing during export retry is kept on cancel and preserves playhead', async () => {
+  const pendingTts = [];
+  const failedEnOnce = new Set();
+  const startedOffsets = [];
+  const startedScripts = [];
+
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: async () => [[['There is a cat.', '猫がいる']]],
+        });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        if (req.lang === 'en' && !failedEnOnce.has(req.text)) {
+          failedEnOnce.add(req.text);
+          return Promise.resolve({ success: false, error: 'offline' });
+        }
+        return new Promise(resolve => { pendingTts.push({ req, resolve }); });
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'running'; this.destination = {}; }
+    resume() { return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.5,
+        length: 36000,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(36000).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio(script, opts = {}) {
+      startedOffsets.push(opts.startOffset);
+      startedScripts.push(script);
+      return { stream: null, stop() {} };
+    },
+    async exportExplainerVideo() {
+      throw new Error('exportExplainerVideo should not start when retry is cancelled');
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  h.select('猫', '猫がいる');
+  await h.worker.drain();
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush();
+
+  // Pause and scrub to ~50% while preview TTS is STILL pending
+  await h.click('lp-explainer-play-btn');
+  const scrub = h.document.getElementById('lp-explainer-scrub');
+  scrub.value = '500';
+  scrub.emit('input');
+  await flush();
+
+  // Start export while preview TTS is still pending, then resolve ONLY the pending Japanese preview cues
+  await h.click('lp-explainer-export-btn');
+  await flush(4);
+  for (let r = 0; r < 6; r++) {
+    const jaOnly = [];
+    const enOnly = [];
+    while (pendingTts.length) {
+      const item = pendingTts.shift();
+      if (item.req.lang === 'ja') jaOnly.push(item);
+      else enOnly.push(item);
+    }
+    pendingTts.push(...enOnly);
+    // Wait until English retry cue is queued (meaning preview ja load finished during export!)
+    if (!jaOnly.length && pendingTts.some(x => x.req.lang === 'en')) break;
+    for (const item of jaOnly) {
+      item.resolve({ success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('ja').toString('base64')] });
+    }
+    await flush(8);
+  }
+  assert.ok(pendingTts.some(x => x.req.lang === 'en'), 'expected English retry request while preview ja finished during export');
+
+  // Cancel during the English retry, then press Play
+  await h.click('lp-explainer-cancel-export-btn');
+  pendingTts.length = 0;
+  await flush(8);
+  await h.click('lp-explainer-play-btn');
+
+  assert.ok(startedScripts.at(-1).narration.some(c => c.lang === 'ja'), 'S6: cancelling export retry must retain preview Japanese narration finished during export');
+  assert.ok(startedOffsets.at(-1) > 5, `S8: playhead must stay near scrubbed ~50% position, got ${startedOffsets.at(-1)}`);
 });

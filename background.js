@@ -775,6 +775,147 @@ function rememberWordMeaning(cache, word, meaning) {
   while (cache.size > 1000) cache.delete(cache.keys().next().value);
 }
 
+const googleTtsClients = ['gtx', 'tw-ob', 'dict-chrome-ex'];
+const googleTtsRetryAt = new Map();
+const googleTtsRetryKey = 'linguaplay_google_tts_retry_at';
+let googleTtsRetryLoaded = null;
+const ttsAudioCache = new Map();
+const pendingTtsRequests = new Map();
+
+function loadGoogleTtsRetry() {
+  googleTtsRetryLoaded ||= Promise.resolve().then(() => chrome.storage.session?.get(googleTtsRetryKey)).then(stored => {
+    const saved = stored?.[googleTtsRetryKey];
+    if (!saved || typeof saved !== 'object') return;
+    for (const client of googleTtsClients) {
+      if (Number.isFinite(saved[client])) googleTtsRetryAt.set(client, Math.max(googleTtsRetryAt.get(client) || 0, saved[client]));
+    }
+  }).catch(() => {});
+  return googleTtsRetryLoaded;
+}
+
+function pauseGoogleTtsClient(client, response) {
+  const retryAfter = response.headers?.get?.('retry-after');
+  const delay = retryAfter ? (Number.isFinite(Number(retryAfter)) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 60000;
+  googleTtsRetryAt.set(client, Math.max(googleTtsRetryAt.get(client) || 0, Date.now() + Math.min(300000, Math.max(60000, Number.isFinite(delay) ? delay : 60000))));
+  Promise.resolve().then(() => chrome.storage.session?.set({[googleTtsRetryKey]: Object.fromEntries(googleTtsRetryAt)})).catch(() => {});
+}
+
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] +
+      (i + 1 < bytes.length ? alphabet[(n >> 6) & 63] : '=') +
+      (i + 2 < bytes.length ? alphabet[n & 63] : '=');
+  }
+  return out;
+}
+
+function splitTtsChunks(text, maxLen = 180) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const chunks = [];
+  let rest = clean;
+  while (rest.length > maxLen) {
+    let splitAt = -1;
+    const slice = rest.slice(0, maxLen + 1);
+    for (const re of [/[。！？.!?]\s*/g, /[、,;:\u3001]\s*/g, /\s+/g]) {
+      let match;
+      while ((match = re.exec(slice)) !== null) {
+        if (match.index + match[0].length >= 12) splitAt = match.index + match[0].length;
+      }
+      if (splitAt > 0) break;
+    }
+    if (splitAt <= 0) splitAt = maxLen;
+    const part = rest.slice(0, splitAt).trim();
+    if (part) chunks.push(part);
+    rest = rest.slice(splitAt).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+async function fetchGoogleTtsChunk(chunk, lang, speed) {
+  await loadGoogleTtsRetry();
+  let lastError = null;
+  for (const client of googleTtsClients) {
+    if (Date.now() < (googleTtsRetryAt.get(client) || 0)) continue;
+    const endpoint = new URL('https://translate.googleapis.com/translate_tts');
+    endpoint.search = new URLSearchParams({
+      ie: 'UTF-8',
+      tl: lang,
+      client,
+      ttsspeed: String(speed),
+      q: chunk,
+    }).toString();
+    const response = await fetch(endpoint.href, {signal: AbortSignal.timeout(6000), credentials: 'omit'});
+    if (response.status === 429) {
+      pauseGoogleTtsClient(client, response);
+      lastError = new Error('TTS service is rate limited (HTTP 429)');
+      continue;
+    }
+    if (response.status >= 500) {
+      lastError = new Error(`TTS unavailable (HTTP ${response.status})`);
+      continue;
+    }
+    if (!response.ok) throw new Error(`TTS unavailable (HTTP ${response.status})`);
+    const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('audio') && !contentType.includes('octet-stream')) {
+      lastError = new Error('Unexpected TTS response type');
+      continue;
+    }
+    const buf = typeof response.arrayBuffer === 'function' ? await response.arrayBuffer() : null;
+    if (!buf || buf.byteLength === 0 || buf.byteLength > 1024 * 1024) {
+      lastError = new Error('Empty or oversized TTS response');
+      continue;
+    }
+    return bytesToBase64(new Uint8Array(buf));
+  }
+  throw lastError || new Error('TTS service is rate limited; try again shortly');
+}
+
+async function fetchTtsAudio(request) {
+  if (typeof request.text !== 'string' || !request.text.trim() || request.text.length > 600) {
+    throw new Error('Invalid TTS text');
+  }
+  const lang = request.lang === 'en' ? 'en' : request.lang === 'ja' ? 'ja' : '';
+  if (!lang) throw new Error('Unsupported TTS language');
+  const rawSpeed = Number(request.speed);
+  const speed = Number.isFinite(rawSpeed) ? Math.min(1.4, Math.max(0.65, Math.round(rawSpeed * 100) / 100)) : 1;
+  const cleanText = request.text.replace(/\s+/g, ' ').trim();
+  const cacheKey = `${lang}:${speed}:${cleanText}`;
+  if (ttsAudioCache.has(cacheKey)) {
+    const cached = ttsAudioCache.get(cacheKey);
+    ttsAudioCache.delete(cacheKey);
+    ttsAudioCache.set(cacheKey, cached);
+    return cached;
+  }
+  if (pendingTtsRequests.has(cacheKey)) return pendingTtsRequests.get(cacheKey);
+
+  const work = (async () => {
+    const parts = splitTtsChunks(cleanText, 180);
+    if (!parts.length) throw new Error('Invalid TTS text');
+    const chunks = [];
+    for (const part of parts) {
+      chunks.push(await fetchGoogleTtsChunk(part, lang, speed));
+    }
+    const result = {success: true, mimeType: 'audio/mpeg', chunks};
+    ttsAudioCache.delete(cacheKey);
+    ttsAudioCache.set(cacheKey, result);
+    while (ttsAudioCache.size > 250) ttsAudioCache.delete(ttsAudioCache.keys().next().value);
+    return result;
+  })().finally(() => pendingTtsRequests.delete(cacheKey));
+
+  pendingTtsRequests.set(cacheKey, work);
+  return work;
+}
+
 async function translateJapanese(request) {
   if (typeof request.text !== 'string' || !request.text.trim() || request.text.length > (request.dictionary ? 256 : 4096)) throw new Error('Invalid Japanese text');
   if (request.dictionary) {
@@ -1284,6 +1425,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (!isTrustedExtensionSender(sender)) { sendResponse({success: false, error: 'Untrusted subtitle request'}); return false; }
     const work = request.action === 'TRANSLATE_JAPANESE' ? translateJapanese(request) : request.action === 'TRANSLATE_WORDS' ? translateWords(request) : request.action === 'JIMAKU_DOWNLOAD' ? downloadJimaku(request) : fetchJimaku(request);
     work.then(sendResponse, error => sendResponse({success: false, error: error.message}));
+    return true;
+  }
+  if (request.action === 'FETCH_TTS_AUDIO') {
+    if (!isTrustedExtensionSender(sender)) { sendResponse({success: false, error: 'Untrusted TTS request'}); return false; }
+    fetchTtsAudio(request).then(sendResponse, error => sendResponse({success: false, error: error.message}));
     return true;
   }
   if (['SAVE_CARD','CLEAR_CARDS','CACHE_LYRICS','REMOVE_LYRICS_CACHE','SET_WORD_STATUS'].includes(request.action)) {

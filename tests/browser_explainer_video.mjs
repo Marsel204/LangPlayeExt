@@ -6,10 +6,35 @@
 // checks Escape cleanup, and optionally saves visual proof screenshots.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function makeWavBase64(durationSec = 0.45, freq = 340, sampleRate = 16000) {
+  const numSamples = Math.round(durationSec * sampleRate);
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i++) {
+    const env = Math.min(1, i / 400, (numSamples - 1 - i) / 400);
+    const val = Math.round(Math.sin((2 * Math.PI * freq * i) / sampleRate) * 12000 * env);
+    buf.writeInt16LE(val, 44 + i * 2);
+  }
+  return buf.toString('base64');
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chromium = process.env.CHROMIUM_PATH || 'chromium';
@@ -103,37 +128,51 @@ try {
   }
 
   async function evaluate(sessionId, expression) {
-    const result = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    const result = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, sessionId);
     if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     return result.result.value;
   }
 
-  await until(async () => (await rpc('Target.getTargets')).targetInfos.find(target =>
+  const worker = await until(async () => (await rpc('Target.getTargets')).targetInfos.find(target =>
     target.type === 'service_worker' && target.url.endsWith('/background.js')), 'extension worker');
+  const { sessionId: workerSession } = await rpc('Target.attachToTarget', { targetId: worker.targetId, flatten: true });
 
   const { targetId } = await rpc('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await rpc('Target.attachToTarget', { targetId, flatten: true });
   await rpc('Page.enable', {}, sessionId);
   await rpc('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
   await rpc('Fetch.enable', { patterns: [{ urlPattern: '*://www.youtube.com/watch*' }, { urlPattern: '*://translate.googleapis.com/*' }] }, sessionId);
+  await rpc('Fetch.enable', { patterns: [{ urlPattern: '*://translate.googleapis.com/*' }] }, workerSession);
+
+  const ttsRequests = [];
+  const sampleWavB64 = makeWavBase64(0.45, 340);
 
   listeners.push(message => {
-    if (message.sessionId !== sessionId || message.method !== 'Fetch.requestPaused') return;
+    if (![sessionId, workerSession].includes(message.sessionId) || message.method !== 'Fetch.requestPaused') return;
     const { requestId, request } = message.params;
+    if (request.url.includes('translate.googleapis.com/translate_tts')) {
+      ttsRequests.push(request.url);
+      rpc('Fetch.fulfillRequest', {
+        requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'audio/wav' }],
+        body: sampleWavB64,
+      }, message.sessionId).catch(() => {});
+      return;
+    }
     if (request.url.includes('translate.googleapis.com')) {
       const body = JSON.stringify([[['A confession that only the two of us can understand', 'ふたりにしか分からない告白を']]]);
       rpc('Fetch.fulfillRequest', {
         requestId, responseCode: 200,
         responseHeaders: [{ name: 'content-type', value: 'application/json; charset=utf-8' }],
         body: Buffer.from(body).toString('base64'),
-      }, sessionId).catch(() => {});
+      }, message.sessionId).catch(() => {});
       return;
     }
     rpc('Fetch.fulfillRequest', {
       requestId, responseCode: 200,
       responseHeaders: [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
       body: Buffer.from(fixtureHtml).toString('base64'),
-    }, sessionId).catch(() => {});
+    }, message.sessionId).catch(() => {});
   });
 
   await rpc('Page.navigate', { url: 'https://www.youtube.com/watch?v=explainer01' }, sessionId);
@@ -168,6 +207,9 @@ try {
   // Click "Explainer video" in Study panel
   await evaluate(sessionId, `document.getElementById('lp-explainer-video-btn').click()`);
   await until(() => evaluate(sessionId, `!document.getElementById('lp-explainer-modal').classList.contains('hidden')`), 'explainer modal opened');
+  await until(() => evaluate(sessionId, `document.getElementById('lp-explainer-status')?.textContent?.includes('TTS voiceover & synthesized sound ready')`), 'TTS voiceover ready');
+  assert.ok(ttsRequests.some(u => u.includes('tl=ja')), 'expected Japanese TTS request');
+  assert.ok(ttsRequests.some(u => u.includes('tl=en')), 'expected English TTS request');
 
   // Jump to Scene 3 (Grammar — N4 〜しか〜ない arc reveal) and pause for deterministic check
   await evaluate(sessionId, `(() => {
@@ -293,10 +335,58 @@ try {
       const files = await readdir(downloadDir);
       const video = files.find(f => /^langplay-explainer-.*\.(mp4|webm)$/i.test(f));
       if (!video) return null;
-      const info = await stat(path.join(downloadDir, video));
-      return info.size > 1000 ? { name: video, size: info.size } : null;
+      const fullPath = path.join(downloadDir, video);
+      const info = await stat(fullPath);
+      return info.size > 1000 ? { name: video, size: info.size, fullPath } : null;
     } catch { return null; }
   }, 'downloaded vertical video file on disk', 10000);
+
+  // Verify the exported container embeds a non-silent audio track containing the 340Hz fixture TTS tone
+  const videoBytes = await readFile(downloadedFile.fullPath);
+  const hasAudioTrack = downloadedFile.name.endsWith('.mp4')
+    ? (videoBytes.includes(Buffer.from('soun')) && (videoBytes.includes(Buffer.from('Opus')) || videoBytes.includes(Buffer.from('mp4a'))))
+    : (videoBytes.includes(Buffer.from('A_OPUS')) || videoBytes.includes(Buffer.from('A_VORBIS')));
+  assert.equal(hasAudioTrack, true, `exported ${downloadedFile.name} must contain an audio track`);
+
+  const decodedAudio = await evaluate(sessionId, `(async () => {
+    const bin = atob(${JSON.stringify(videoBytes.toString('base64'))});
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const ctx = new AudioContext();
+    try {
+      const ab = await ctx.decodeAudioData(u8.buffer);
+      const data = ab.getChannelData(0);
+      let sum = 0;
+      let peak = 0;
+      for (let i = 0; i < data.length; i++) {
+        const a = Math.abs(data[i]);
+        sum += a * a;
+        if (a > peak) peak = a;
+      }
+      // Measure 340 Hz fixture tone energy across 0.4s windows
+      const sr = ab.sampleRate;
+      const win = Math.min(data.length, Math.round(sr * 0.35));
+      let maxTone340 = 0;
+      for (let off = 0; off + win <= data.length; off += Math.round(sr * 0.25)) {
+        let re = 0;
+        let im = 0;
+        const step = (2 * Math.PI * 340) / sr;
+        for (let k = 0; k < win; k++) {
+          const v = data[off + k];
+          re += v * Math.cos(step * k);
+          im -= v * Math.sin(step * k);
+        }
+        const mag = Math.hypot(re, im) / win;
+        if (mag > maxTone340) maxTone340 = mag;
+      }
+      return { duration: ab.duration, rms: Math.sqrt(sum / Math.max(1, data.length)), peak, maxTone340 };
+    } finally {
+      await ctx.close();
+    }
+  })()`);
+  assert.ok(decodedAudio.rms > 0.02, `exported audio RMS too low (silent?): ${decodedAudio.rms}`);
+  assert.ok(decodedAudio.peak > 0.1, `exported audio peak too low: ${decodedAudio.peak}`);
+  assert.ok(decodedAudio.maxTone340 > 0.05, `exported audio missing 340 Hz fixture TTS tone: ${decodedAudio.maxTone340}`);
 
   // Verify native Tab and Shift+Tab keep focus trapped inside the dialog even after clicking canvas or blurring to body
   const sendKey = async (key, shift = false) => {
