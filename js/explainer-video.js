@@ -834,22 +834,38 @@
       : 'recap';
 
     let sweepTokenIdx = -1;
+    const hookNarration = Array.isArray(script.narration) ? script.narration.find(c => c.id === 'hook-sentence') : null;
+    const recapNarration = Array.isArray(script.narration) ? script.narration.find(c => c.id === 'recap-sentence') : null;
     if (activeMode === 'hook' && script.tokens.length) {
-      const p = clamp((t - 0.35) / Math.max(0.4, s0.end - 0.65));
-      if (t >= 0.35 && t <= s0.end - 0.2) {
+      const sweepStart = hookNarration ? hookNarration.start : 0.35;
+      const sweepEnd = hookNarration
+        ? Math.min(s0.end - 0.12, hookNarration.start + Math.max(0.45, hookNarration.duration))
+        : (s0.end - 0.2);
+      const p = clamp((t - sweepStart) / Math.max(0.4, sweepEnd - sweepStart));
+      if (t >= sweepStart && t <= sweepEnd) {
         sweepTokenIdx = Math.min(script.tokens.length - 1, Math.floor(p * script.tokens.length));
       }
     } else if (activeMode === 'recap' && script.tokens.length) {
-      const p = clamp((t - (s4.start + 0.35)) / Math.max(0.4, (s4.end - s4.start) - 1.25));
-      if (t >= s4.start + 0.35 && t <= s4.end - 0.85) {
+      const sweepStart = recapNarration ? recapNarration.start : (s4.start + 0.35);
+      const sweepEnd = recapNarration
+        ? Math.min(s4.end - 0.2, recapNarration.start + Math.max(0.45, recapNarration.duration))
+        : (s4.end - 0.85);
+      const p = clamp((t - sweepStart) / Math.max(0.4, sweepEnd - sweepStart));
+      if (t >= sweepStart && t <= sweepEnd) {
         sweepTokenIdx = Math.min(script.tokens.length - 1, Math.floor(p * script.tokens.length));
       }
     }
 
     let activeVocabIdx = 0;
     if (activeMode === 'vocab' && script.vocab.length) {
-      const rel = clamp((t - s3.start) / Math.max(0.1, s3.end - s3.start));
-      activeVocabIdx = Math.min(script.vocab.length - 1, Math.floor(rel * script.vocab.length));
+      if (Array.isArray(script.vocabTimings) && script.vocabTimings.length === script.vocab.length) {
+        for (let i = 0; i < script.vocabTimings.length; i++) {
+          if (t >= script.vocabTimings[i].start) activeVocabIdx = i;
+        }
+      } else {
+        const rel = clamp((t - s3.start) / Math.max(0.1, s3.end - s3.start));
+        activeVocabIdx = Math.min(script.vocab.length - 1, Math.floor(rel * script.vocab.length));
+      }
     }
 
     // Draw Hero Sentence Card
@@ -1201,7 +1217,7 @@
     ctx.fillStyle = '#e2e8f0';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText('Read the Japanese line', barBaseX + 64, y + pillH / 2 + 0.5);
+    ctx.fillText('Listen & read the line', barBaseX + 64, y + pillH / 2 + 0.5);
 
     ctx.font = `500 17px ${FONT_UI}`;
     ctx.fillStyle = 'rgba(203, 213, 225, 0.65)';
@@ -1480,10 +1496,13 @@
     const rowH = 122;
     const rowGap = 16;
 
+    const hasTimings = Array.isArray(script.vocabTimings) && script.vocabTimings.length === count;
     ctx.save();
     for (let i = 0; i < count; i++) {
       const card = script.vocab[i];
-      const appearAt = s3.start + (i * dur) / Math.max(1, count) * 0.85;
+      const appearAt = hasTimings
+        ? Math.max(s3.start, script.vocabTimings[i].start - 0.12)
+        : (s3.start + (i * dur) / Math.max(1, count) * 0.85);
       const p = easeOutCubic(clamp((t - appearAt) / 0.40));
       if (p <= 0.01) continue;
 
@@ -1597,13 +1616,487 @@
     ctx.restore();
   }
 
-  // ── Web Audio API Synthesized Soundtrack (Zero Source Audio Capture) ────
+  // ── TTS Narration Cue Planning & Timeline Alignment ─────────────────────
+
+  function cleanEnglishTts(text, fallback = '') {
+    let s = cleanText(text)
+      // Drop inline Japanese spans so English TTS does not stall or misread kanji/kana
+      .replace(/[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]+/g, ' ')
+      .replace(/[“”"`「」『』()（）【】]/g, ' ')
+      .replace(/(^|[^A-Za-z0-9])['’]+|['’]+([^A-Za-z0-9]|$)/g, '$1 $2')
+      .replace(/[→・…—–]+/g, ', ')
+      .replace(/\s*,\s*(,\s*)+/g, ', ')
+      .replace(/\s+/g, ' ')
+      .replace(/^[,;:\s]+|[,;:\s]+$/g, '')
+      .trim();
+    return s || fallback;
+  }
+
+  function buildTtsCueSpecs(script) {
+    if (!script || !script.sentence) return [];
+    const specs = [];
+    const pushCue = (cue) => {
+      const text = cleanText(cue.text);
+      if (!text) return;
+      specs.push({ ...cue, text });
+    };
+
+    // Scene 0 (hook): read the full Japanese sentence clearly
+    pushCue({
+      id: 'hook-sentence',
+      sceneId: 'hook',
+      lang: 'ja',
+      text: script.sentence,
+      speed: 0.95,
+      minOffset: 0.25,
+    });
+
+    // Scene 1 (focus): target Japanese expression + brief English spotlight
+    const f = script.focus || {};
+    if (f.jp) {
+      pushCue({
+        id: 'focus-jp',
+        sceneId: 'focus',
+        lang: 'ja',
+        text: f.jp,
+        speed: 0.90,
+        minOffset: 0.16,
+      });
+    }
+    const focusLiteral = cleanEnglishTts(f.literal);
+    let focusEn = '';
+    if (f.eyebrow === 'WAIT A SECOND…') {
+      focusEn = 'Negative form, yet it means only.';
+    } else if (f.eyebrow === 'FLAGGED LEARNING WORD') {
+      focusEn = focusLiteral || 'Flagged learning word.';
+    } else if (f.eyebrow === 'KEY GRAMMAR SPOT') {
+      focusEn = focusLiteral || 'Key grammar pattern.';
+    } else {
+      focusEn = focusLiteral || 'Word spotlight.';
+    }
+    pushCue({
+      id: 'focus-en',
+      sceneId: 'focus',
+      lang: 'en',
+      text: focusEn,
+      speed: 1.0,
+      minOffset: 0.16,
+    });
+
+    // Scene 2 (grammar): pattern/phrase pronunciation + concise English explanation
+    const g = script.grammar || {};
+    if (g.kind === 'jlpt') {
+      const jpPart = g.arcPair ? `${g.arcPair.partA}、${g.arcPair.partB}` : (g.matched || '');
+      if (jpPart) {
+        pushCue({
+          id: 'grammar-jp',
+          sceneId: 'grammar',
+          lang: 'ja',
+          text: jpPart,
+          speed: 0.90,
+          minOffset: 0.18,
+        });
+      }
+      const shortMeaning = cleanEnglishTts((g.meaning || '').split(';')[0], 'key grammar pattern');
+      pushCue({
+        id: 'grammar-en',
+        sceneId: 'grammar',
+        lang: 'en',
+        text: `${g.level || 'JLPT'}: ${shortMeaning}.`,
+        speed: 1.0,
+        minOffset: 0.18,
+      });
+    } else if (g.kind === 'ai_phrases' && Array.isArray(g.phrases) && g.phrases.length) {
+      g.phrases.slice(0, 2).forEach((p, idx) => {
+        pushCue({
+          id: `grammar-phrase-${idx}-jp`,
+          sceneId: 'grammar',
+          lang: 'ja',
+          text: p.phrase,
+          speed: 0.92,
+          minOffset: 0.16,
+        });
+        const exp = cleanEnglishTts(truncate(p.explanation, 76));
+        if (exp) {
+          pushCue({
+            id: `grammar-phrase-${idx}-en`,
+            sceneId: 'grammar',
+            lang: 'en',
+            text: exp,
+            speed: 1.0,
+            minOffset: 0.16,
+          });
+        }
+      });
+    } else {
+      if (g.title && g.title !== f.jp && /[\u3040-\u30ff\u3400-\u9fff]/.test(g.title)) {
+        pushCue({
+          id: 'grammar-jp',
+          sceneId: 'grammar',
+          lang: 'ja',
+          text: g.title,
+          speed: 0.90,
+          minOffset: 0.18,
+        });
+      }
+      const meaning = cleanEnglishTts((g.meaning || '').split(';')[0], 'Study each word in order.');
+      pushCue({
+        id: 'grammar-en',
+        sceneId: 'grammar',
+        lang: 'en',
+        text: meaning,
+        speed: 1.0,
+        minOffset: 0.18,
+      });
+    }
+
+    // Scene 3 (vocab): speak each spotlight card's Japanese word and English meaning
+    const vocabList = Array.isArray(script.vocab) ? script.vocab : [];
+    vocabList.forEach((card, idx) => {
+      pushCue({
+        id: `vocab-${idx}-jp`,
+        sceneId: 'vocab',
+        vocabIndex: idx,
+        lang: 'ja',
+        text: card.surface,
+        speed: 0.90,
+        minOffset: 0.12,
+      });
+      const gloss = cleanEnglishTts((card.meaning || '').split(/[;,]/)[0], 'key word');
+      pushCue({
+        id: `vocab-${idx}-en`,
+        sceneId: 'vocab',
+        vocabIndex: idx,
+        lang: 'en',
+        text: gloss,
+        speed: 1.0,
+        minOffset: 0.12,
+      });
+    });
+
+    // Scene 4 (recap): full Japanese sentence once more + natural English meaning
+    pushCue({
+      id: 'recap-sentence',
+      sceneId: 'recap',
+      lang: 'ja',
+      text: script.sentence,
+      speed: 0.95,
+      minOffset: 0.25,
+    });
+    const finaleEn = cleanEnglishTts(script.finale?.translation, 'Read the complete sentence in context.');
+    pushCue({
+      id: 'recap-en',
+      sceneId: 'recap',
+      lang: 'en',
+      text: finaleEn,
+      speed: 1.0,
+      minOffset: 0.18,
+    });
+
+    return specs;
+  }
+
+  function applyNarrationToScript(script, buffersByCueId) {
+    if (!script || !Array.isArray(script.scenes) || script.scenes.length < 5) return script;
+    const specs = buildTtsCueSpecs(script);
+    const hasAnyBuffer = specs.some(s => buffersByCueId && buffersByCueId.get(s.id));
+    if (!hasAnyBuffer) {
+      return { ...script, narration: [], vocabTimings: null };
+    }
+
+    const baseScenes = Array.isArray(script._baseScenes) && script._baseScenes.length >= 5
+      ? script._baseScenes
+      : script.scenes;
+    const newScenes = [];
+    const narration = [];
+    let vocabTimings = null;
+    let cursorSceneStart = 0;
+
+    for (let sIdx = 0; sIdx < baseScenes.length; sIdx++) {
+      const baseSc = baseScenes[sIdx];
+      const baseDur = Math.max(2.0, baseSc.end - baseSc.start);
+      const sceneSpecs = specs.filter(sp => sp.sceneId === baseSc.id);
+
+      if (baseSc.id === 'vocab' && Array.isArray(script.vocab) && script.vocab.length) {
+        const count = script.vocab.length;
+        const minSlotDur = Math.max(1.75, baseDur / count);
+        vocabTimings = [];
+        let slotStart = cursorSceneStart;
+
+        for (let vIdx = 0; vIdx < count; vIdx++) {
+          const cardSpecs = sceneSpecs.filter(sp => sp.vocabIndex === vIdx);
+          let tCur = slotStart + 0.14;
+          for (const sp of cardSpecs) {
+            const buf = buffersByCueId.get(sp.id);
+            if (!buf || !(buf.duration > 0)) continue;
+            narration.push({
+              id: sp.id,
+              sceneId: sp.sceneId,
+              vocabIndex: vIdx,
+              lang: sp.lang,
+              text: sp.text,
+              start: Number(tCur.toFixed(3)),
+              duration: buf.duration,
+              buffer: buf,
+            });
+            tCur += buf.duration + 0.14;
+          }
+          const slotEnd = Math.max(slotStart + minSlotDur, tCur + 0.18);
+          vocabTimings.push({ start: Number(slotStart.toFixed(3)), end: Number(slotEnd.toFixed(3)) });
+          slotStart = slotEnd;
+        }
+        const sceneEnd = Math.max(cursorSceneStart + baseDur, slotStart + 0.15);
+        newScenes.push({ ...baseSc, start: Number(cursorSceneStart.toFixed(3)), end: Number(sceneEnd.toFixed(3)) });
+        cursorSceneStart = sceneEnd;
+        continue;
+      }
+
+      let tCur = cursorSceneStart + (sceneSpecs[0]?.minOffset ?? 0.22);
+      let placedAny = false;
+      for (const sp of sceneSpecs) {
+        const buf = buffersByCueId.get(sp.id);
+        if (!buf || !(buf.duration > 0)) continue;
+        const cueStart = placedAny ? tCur : Math.max(cursorSceneStart + (sp.minOffset ?? 0.22), tCur);
+        narration.push({
+          id: sp.id,
+          sceneId: sp.sceneId,
+          lang: sp.lang,
+          text: sp.text,
+          start: Number(cueStart.toFixed(3)),
+          duration: buf.duration,
+          buffer: buf,
+        });
+        tCur = cueStart + buf.duration + 0.22;
+        placedAny = true;
+      }
+      const sceneEnd = Math.max(cursorSceneStart + baseDur, placedAny ? tCur + 0.22 : cursorSceneStart + baseDur);
+      newScenes.push({ ...baseSc, start: Number(cursorSceneStart.toFixed(3)), end: Number(sceneEnd.toFixed(3)) });
+      cursorSceneStart = sceneEnd;
+    }
+
+    const [n0, n1, n2, n3, n4] = newScenes;
+    const chimes = [
+      [0.20, 659.25, 0.075],
+      [0.34, 880.00, 0.055],
+      [n1.start + 0.08, 587.33, 0.065],
+      [n2.start + 0.08, 659.25, 0.075],
+      [n2.start + 0.28, 987.77, 0.065],
+      [n2.start + 0.46, 1318.51, 0.05],
+    ];
+    if (vocabTimings) {
+      for (let i = 0; i < vocabTimings.length; i++) {
+        chimes.push([vocabTimings[i].start + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
+      }
+    } else {
+      const vocabDur = Math.max(0.1, n3.end - n3.start);
+      for (let i = 0; i < (script.vocab?.length || 0); i++) {
+        chimes.push([n3.start + (i * vocabDur) / Math.max(1, script.vocab.length) + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
+      }
+    }
+    chimes.push(
+      [n4.start + 0.10, 659.25, 0.065],
+      [n4.start + 0.24, 880.00, 0.065],
+      [n4.start + 0.38, 1108.73, 0.055]
+    );
+
+    return {
+      ...script,
+      _baseScenes: baseScenes,
+      duration: Number(n4.end.toFixed(2)),
+      scenes: newScenes,
+      chimes,
+      vocabTimings,
+      narration,
+    };
+  }
+
+  function base64ToArrayBuffer(base64) {
+    if (typeof root.atob === 'function') {
+      const bin = root.atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    }
+    if (typeof Buffer !== 'undefined') {
+      const buf = Buffer.from(base64, 'base64');
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    }
+    throw new Error('Base64 decoding is unavailable.');
+  }
+
+  function decodeAudioDataCompat(audioCtx, arrayBuffer) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onDone = (val) => { if (!settled) { settled = true; resolve(val); } };
+      const onErr = (err) => { if (!settled) { settled = true; reject(err); } };
+      const res = audioCtx.decodeAudioData(arrayBuffer, onDone, onErr);
+      if (res && typeof res.then === 'function') res.then(onDone, onErr);
+    });
+  }
+
+  function trimAudioBufferSilence(audioCtx, buffer) {
+    if (!buffer || !buffer.length || typeof buffer.getChannelData !== 'function' || typeof audioCtx.createBuffer !== 'function') {
+      return buffer;
+    }
+    const sr = buffer.sampleRate || 24000;
+    const chCount = buffer.numberOfChannels || 1;
+    const threshold = 0.008;
+    let first = buffer.length;
+    let last = -1;
+    for (let ch = 0; ch < chCount; ch++) {
+      const data = buffer.getChannelData(ch);
+      for (let i = 0; i < first; i++) {
+        if (Math.abs(data[i]) > threshold) { first = i; break; }
+      }
+      for (let i = buffer.length - 1; i > last; i--) {
+        if (Math.abs(data[i]) > threshold) { last = i; break; }
+      }
+    }
+    if (first > last) return buffer;
+    const pad = Math.round(sr * 0.025);
+    const start = Math.max(0, first - pad);
+    const end = Math.min(buffer.length, last + pad + 1);
+    const trimmedLen = end - start;
+    if (trimmedLen <= 0 || trimmedLen >= buffer.length - Math.round(sr * 0.06)) return buffer;
+
+    const outBuf = audioCtx.createBuffer(chCount, trimmedLen, sr);
+    const fadeSamples = Math.min(Math.round(sr * 0.008), Math.floor(trimmedLen / 4));
+    for (let ch = 0; ch < chCount; ch++) {
+      const slice = buffer.getChannelData(ch).subarray(start, end);
+      const dest = outBuf.getChannelData(ch);
+      dest.set(slice);
+      for (let i = 0; i < fadeSamples; i++) {
+        const g = i / fadeSamples;
+        dest[i] *= g;
+        dest[trimmedLen - 1 - i] *= g;
+      }
+    }
+    return outBuf;
+  }
+
+  function concatAudioBuffers(audioCtx, buffers) {
+    const valid = buffers.filter(b => b && b.length > 0);
+    if (!valid.length) return null;
+    if (valid.length === 1) return trimAudioBufferSilence(audioCtx, valid[0]);
+    const channels = valid[0].numberOfChannels || 1;
+    const sampleRate = valid[0].sampleRate;
+    const compatible = valid.every(b => b.numberOfChannels === channels && b.sampleRate === sampleRate);
+    if (!compatible || typeof audioCtx.createBuffer !== 'function') return trimAudioBufferSilence(audioCtx, valid[0]);
+    const totalLength = valid.reduce((sum, b) => sum + b.length, 0);
+    const merged = audioCtx.createBuffer(channels, totalLength, sampleRate);
+    for (let ch = 0; ch < channels; ch++) {
+      const out = merged.getChannelData(ch);
+      let offset = 0;
+      for (const b of valid) {
+        out.set(b.getChannelData(ch), offset);
+        offset += b.length;
+      }
+    }
+    return trimAudioBufferSilence(audioCtx, merged);
+  }
+
+  async function prepareExplainerNarration(script, options = {}) {
+    const specs = buildTtsCueSpecs(script);
+    if (!specs.length || typeof options.fetchTts !== 'function') {
+      return { script: applyNarrationToScript(script, new Map()), loadedCount: 0, totalCount: specs.length };
+    }
+
+    const AudioCtx = root.AudioContext || root.webkitAudioContext;
+    const ownsCtx = !options.audioContext;
+    const audioCtx = options.audioContext || (AudioCtx ? new AudioCtx() : null);
+    if (!audioCtx || typeof audioCtx.decodeAudioData !== 'function') {
+      if (ownsCtx && audioCtx) {
+        try { audioCtx.close?.(); } catch {}
+      }
+      return { script: applyNarrationToScript(script, new Map()), loadedCount: 0, totalCount: specs.length };
+    }
+
+    const cache = options.cache instanceof Map ? options.cache : new Map();
+    const signal = options.signal || null;
+
+    try {
+      const uniqueByKey = new Map();
+      for (const sp of specs) {
+        const key = `${sp.lang}:${sp.speed}:${sp.text}`;
+        if (!uniqueByKey.has(key)) uniqueByKey.set(key, sp);
+      }
+
+      const keys = [...uniqueByKey.keys()].filter(k => !cache.has(k));
+      const concurrency = 4;
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(concurrency, keys.length) }, async () => {
+        while (cursor < keys.length) {
+          if (signal?.aborted) throw new Error('Export cancelled.');
+          const key = keys[cursor++];
+          const sp = uniqueByKey.get(key);
+          try {
+            const resp = await options.fetchTts({ lang: sp.lang, text: sp.text, speed: sp.speed, signal });
+            if (signal?.aborted) throw new Error('Export cancelled.');
+            const rawChunks = Array.isArray(resp?.chunks) ? resp.chunks : (resp?.audioBase64 ? [resp.audioBase64] : []);
+            const decodedChunks = [];
+            for (const b64 of rawChunks) {
+              if (!b64 || typeof b64 !== 'string') continue;
+              const decoded = await decodeAudioDataCompat(audioCtx, base64ToArrayBuffer(b64));
+              if (decoded && decoded.duration > 0) decodedChunks.push(decoded);
+            }
+            const merged = concatAudioBuffers(audioCtx, decodedChunks);
+            if (merged) cache.set(key, merged);
+          } catch (err) {
+            if (signal?.aborted || err?.message === 'Export cancelled.') throw err;
+          }
+        }
+      });
+      await Promise.all(workers);
+
+      const buffersByCueId = new Map();
+      let loadedCount = 0;
+      for (const sp of specs) {
+        const key = `${sp.lang}:${sp.speed}:${sp.text}`;
+        const buf = cache.get(key);
+        if (buf) {
+          buffersByCueId.set(sp.id, buf);
+          loadedCount++;
+        }
+      }
+      return {
+        script: applyNarrationToScript(script, buffersByCueId),
+        loadedCount,
+        totalCount: specs.length,
+      };
+    } finally {
+      if (ownsCtx) {
+        try { audioCtx.close?.(); } catch {}
+      }
+    }
+  }
+
+  // ── Web Audio API Soundtrack + TTS Voiceover (Zero Source Audio Capture)
+
+  function mergeDuckingIntervals(cues, minTime, maxTime) {
+    const raw = [];
+    for (const cue of cues || []) {
+      if (!cue?.buffer || !(cue.duration > 0)) continue;
+      const s = Math.max(minTime, cue.start - 0.08);
+      const e = Math.min(maxTime, cue.start + cue.duration + 0.14);
+      if (e > s) raw.push([s, e]);
+    }
+    raw.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [s, e] of raw) {
+      if (!merged.length || s > merged[merged.length - 1][1] + 0.16) {
+        merged.push([s, e]);
+      } else {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+      }
+    }
+    return merged;
+  }
 
   function startExplainerAudio(script, options = {}) {
     const AudioCtx = root.AudioContext || root.webkitAudioContext;
-    if (!AudioCtx) return { stream: null, stop() {} };
+    if (!AudioCtx && !options.audioContext) return { stream: null, ready: Promise.resolve(), stop() {} };
 
-    const audioCtx = new AudioCtx();
+    const audioCtx = options.audioContext || new AudioCtx();
     const nodes = [];
     let stream = null;
     let stopped = false;
@@ -1622,21 +2115,79 @@
     }
 
     try {
+      if (typeof audioCtx.resume === 'function' && audioCtx.state === 'suspended') {
+        Promise.resolve(audioCtx.resume()).catch(() => {});
+      }
+
       const masterGain = audioCtx.createGain();
-      masterGain.gain.value = 0.85;
+      masterGain.gain.value = 0.92;
+
+      let outputNode = masterGain;
+      if (typeof audioCtx.createDynamicsCompressor === 'function') {
+        const comp = audioCtx.createDynamicsCompressor();
+        comp.threshold.value = -14;
+        comp.knee.value = 14;
+        comp.ratio.value = 3.5;
+        comp.attack.value = 0.005;
+        comp.release.value = 0.16;
+        masterGain.connect(comp);
+        outputNode = comp;
+      }
 
       if (options.toStream && typeof audioCtx.createMediaStreamDestination === 'function') {
         const dest = audioCtx.createMediaStreamDestination();
         stream = dest.stream;
-        masterGain.connect(dest);
+        outputNode.connect(dest);
       }
       if (options.toSpeakers !== false) {
-        masterGain.connect(audioCtx.destination);
+        outputNode.connect(audioCtx.destination);
       }
 
       const startOffset = Math.max(0, Number(options.startOffset) || 0);
-      const baseTime = audioCtx.currentTime + 0.02;
+      const baseTime = audioCtx.currentTime + 0.03;
       const remaining = Math.max(0.1, script.duration - startOffset);
+      const narrationCues = Array.isArray(script.narration) ? script.narration.filter(c => c?.buffer && c.duration > 0) : [];
+      const hasNarration = narrationCues.length > 0 && typeof audioCtx.createBufferSource === 'function';
+
+      // Warm ambient pad bus, ducked smoothly beneath TTS narration
+      const padBus = audioCtx.createGain();
+      const padNominal = hasNarration ? 0.055 : 0.095;
+      const padDucked = 0.022;
+      const duckWindows = hasNarration ? mergeDuckingIntervals(narrationCues, startOffset, script.duration) : [];
+
+      if (duckWindows.length) {
+        const startsDucked = duckWindows[0][0] <= startOffset + 0.02;
+        padBus.gain.setValueAtTime(startsDucked ? padDucked : padNominal, baseTime);
+        let lastTime = baseTime;
+        for (const [ws, we] of duckWindows) {
+          const ts = Math.max(lastTime, baseTime + Math.max(0, ws - startOffset));
+          const te = Math.max(ts + 0.02, baseTime + Math.max(0.02, we - startOffset));
+          if (ws > startOffset + 0.02) {
+            const rampStart = Math.max(lastTime, ts - 0.06);
+            padBus.gain.setValueAtTime(padNominal, rampStart);
+            const rampEnd = Math.max(rampStart + 0.01, ts);
+            padBus.gain.linearRampToValueAtTime(padDucked, rampEnd);
+            lastTime = rampEnd;
+          }
+          const holdEnd = Math.max(lastTime, te - 0.08);
+          padBus.gain.setValueAtTime(padDucked, holdEnd);
+          const restoreEnd = Math.max(holdEnd + 0.01, te + 0.06);
+          padBus.gain.linearRampToValueAtTime(padNominal, restoreEnd);
+          lastTime = restoreEnd;
+        }
+      } else {
+        padBus.gain.value = padNominal;
+      }
+
+      if (typeof audioCtx.createBiquadFilter === 'function') {
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 1250;
+        padBus.connect(filter);
+        filter.connect(masterGain);
+      } else {
+        padBus.connect(masterGain);
+      }
 
       // Subtle warm lo-fi ambient pad chords
       const chords = [
@@ -1658,29 +2209,31 @@
 
         const chordGain = audioCtx.createGain();
         chordGain.gain.setValueAtTime(0.0001, t0);
-        chordGain.gain.linearRampToValueAtTime(0.045, Math.min(t1, t0 + 0.7));
-        chordGain.gain.setValueAtTime(0.045, Math.max(t0 + 0.05, t1 - 0.7));
+        chordGain.gain.linearRampToValueAtTime(1.0, Math.min(t1, t0 + 0.65));
+        chordGain.gain.setValueAtTime(1.0, Math.max(t0 + 0.05, t1 - 0.65));
         chordGain.gain.linearRampToValueAtTime(0.0001, t1);
-        chordGain.connect(masterGain);
+        chordGain.connect(padBus);
 
-        for (const freq of freqs) {
+        freqs.forEach((freq, fIdx) => {
           const osc = audioCtx.createOscillator();
           nodes.push(osc);
-          osc.type = 'sine';
+          osc.type = fIdx === 0 ? 'triangle' : 'sine';
           osc.frequency.setValueAtTime(freq, t0);
           osc.connect(chordGain);
           osc.start(t0);
           osc.stop(t1 + 0.05);
-        }
+        });
       });
 
       // Soft glassy scene transition chimes
       for (const [chimeTime, freq, amp] of script.chimes || []) {
         if (chimeTime < startOffset - 0.02) continue;
         const t0 = baseTime + (chimeTime - startOffset);
+        const underSpeech = duckWindows.some(([ws, we]) => chimeTime >= ws && chimeTime <= we);
+        const peakAmp = Math.min(0.16, amp * (underSpeech ? 0.9 : 1.45));
         const gain = audioCtx.createGain();
         gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.linearRampToValueAtTime(amp, t0 + 0.018);
+        gain.gain.linearRampToValueAtTime(peakAmp, t0 + 0.018);
         gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.95);
         gain.connect(masterGain);
 
@@ -1691,6 +2244,27 @@
         osc.connect(gain);
         osc.start(t0);
         osc.stop(t0 + 1.0);
+      }
+
+      // Spoken TTS narration cues
+      if (hasNarration) {
+        const voiceGain = audioCtx.createGain();
+        voiceGain.gain.value = 1.05;
+        voiceGain.connect(masterGain);
+
+        for (const cue of narrationCues) {
+          const cueEnd = cue.start + cue.duration;
+          if (cueEnd <= startOffset + 0.12) continue;
+          const src = audioCtx.createBufferSource();
+          src.buffer = cue.buffer;
+          src.connect(voiceGain);
+          nodes.push(src);
+          if (cue.start >= startOffset) {
+            src.start(baseTime + (cue.start - startOffset));
+          } else {
+            src.start(baseTime, startOffset - cue.start);
+          }
+        }
       }
 
       const autoClose = setTimeout(stop, (remaining + 0.4) * 1000);
@@ -1766,6 +2340,8 @@
       }
       if (audioHandle) {
         try { audioHandle.stop(); } catch {}
+      } else if (options.audioContext) {
+        try { options.audioContext.close?.(); } catch {}
       }
       if (videoStream) {
         for (const track of videoStream.getTracks()) track.stop();
@@ -1799,7 +2375,7 @@
       renderExplainerFrame(ctx, script, 0);
       videoStream = canvas.captureStream(script.fps || FPS);
       audioHandle = withAudio
-        ? startExplainerAudio(script, { toStream: true, toSpeakers: false, startOffset: 0 })
+        ? startExplainerAudio(script, { toStream: true, toSpeakers: false, startOffset: 0, audioContext: options.audioContext })
         : { stream: null, stop() {} };
       const audioTracks = audioHandle.stream ? audioHandle.stream.getAudioTracks() : [];
       const hasAudio = audioTracks.length > 0;
@@ -1878,6 +2454,9 @@
     FPS,
     ASPECT_RATIO,
     buildExplainerScript,
+    buildTtsCueSpecs,
+    applyNarrationToScript,
+    prepareExplainerNarration,
     renderExplainerFrame,
     startExplainerAudio,
     chooseVideoMimeType,
