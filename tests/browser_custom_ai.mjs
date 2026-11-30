@@ -16,6 +16,7 @@ const sentenceExplanation = JSON.parse(await readFile(path.join(root, 'tests/fix
 const browserBinary = process.env.CHROMIUM_PATH || 'chromium';
 const profile = await mkdtemp(path.join(tmpdir(), 'linguaplay-browser-'));
 const requests = [];
+let analysisCount = 0;
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', chunk => body += chunk);
@@ -39,7 +40,7 @@ const server = http.createServer((req, res) => {
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(sentenceExplanation) } }] }));
-      }, 5200);
+      }, ++analysisCount === 1 ? 32000 : 5200);
       return;
     }
     if (req.headers.origin === 'https://www.youtube.com') {

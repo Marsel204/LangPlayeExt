@@ -187,9 +187,9 @@ export async function checkSubtitleVisibility({ root, evaluate, rpc, sessionId, 
     await evaluate('document.getElementById("lp-ai-btn").focus()');
     await click('lp-ai-btn');
     assert.equal(await evaluate('document.getElementById("lp-ai-loading").style.display'), 'block');
-    await waitFor('document.getElementById("lp-ai-loading").style.display === "none"', 100);
-    assert.ok(Date.now() - started >= 5000);
-    assert.equal(await evaluate('document.getElementById("lp-ai-results").textContent.includes("9ROUTER (study-combo) BREAKDOWN")'), true, 'A slow router analysis must reach the drawer instead of timing out');
+    await waitFor('document.getElementById("lp-ai-loading").style.display === "none"', 400);
+    assert.match(await evaluate('document.getElementById("lp-ai-results").textContent'), /9ROUTER \(study-combo\) BREAKDOWN/, 'A slow router analysis must reach the drawer instead of timing out');
+    assert.ok(Date.now() - started >= 32000);
     assert.equal(await evaluate('document.getElementById("lp-ai-results").textContent.includes("AI Analysis Notice")'), false);
     assert.deepEqual(await evaluate('[...document.querySelectorAll("#lp-ai-results h3")].map(el => el.textContent)'), ['Meaning', 'How it works', 'Main takeaway']);
     assert.equal(await evaluate('document.querySelector("#lp-ai-results details").open'), false, 'Vocabulary stays optional');

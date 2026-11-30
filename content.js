@@ -2464,9 +2464,9 @@
   }
 
   // ── Sensei AI LLM Call Engine (Shared Across LinguaPlay) ──
-  async function callSenseiLlmApi({ messages, isJson }) {
+  async function callSenseiLlmApi({ messages, isJson, sentenceExplanation = false }) {
     return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ action: 'CALL_9ROUTER_AI', messages, isJson }, response => {
+      chrome.runtime.sendMessage({ action: 'CALL_9ROUTER_AI', messages, isJson, ...(sentenceExplanation ? { sentenceExplanation } : {}) }, response => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
         } else if (!response || !response.success) {
@@ -5993,7 +5993,8 @@ Respond with ONLY valid JSON:
         try {
           const rawText = await callSenseiLlmApi({
             messages,
-            isJson: true
+            isJson: true,
+            sentenceExplanation: true
           });
 
           if (!isCurrent()) return;
