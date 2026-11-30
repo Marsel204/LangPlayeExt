@@ -34,6 +34,37 @@ test('Explain this sentence shows meaning, grammar connections and takeaway befo
   assert.match(prompt, /"japanese_readings"/);
 });
 
+test('a timeout while reading an explanation clears loading and allows a retry', async () => {
+  let attempts = 0;
+  const deadlines = new WeakMap();
+  const h = await create({linguaplay_9router_model: 'study-combo'}, {
+    fetch: async call => {
+      if (call.category !== 'router') return response([[['translation']]]);
+      if (call.options.body.includes('word_by_word') && ++attempts === 1) {
+        return {ok: true, json: async () => {
+          deadlines.get(call.options.signal).abort(new DOMException('signal timed out', 'TimeoutError'));
+          throw new DOMException('body read aborted', 'AbortError');
+        }};
+      }
+      return response({choices: [{message: {content: JSON.stringify(explanation)}}]});
+    }
+  });
+  h.worker.sandbox.AbortSignal = {timeout: () => {
+    const deadline = new AbortController();
+    deadlines.set(deadline.signal, deadline);
+    return deadline.signal;
+  }};
+  h.select('触れ合えば', explanation.sentence_translation.jp, {furigana: 'ふれあえば', romaji: 'fureaeba'});
+  await h.click('lp-ai-btn');
+  await h.worker.drain();
+  assert.equal(h.elements.get('lp-ai-loading').style.display, 'none');
+  assert.match(h.elements.get('lp-ai-error-text').textContent, /more than 2 minutes/);
+
+  await h.click('lp-ai-btn');
+  await h.worker.drain();
+  assert.match(h.elements.get('lp-ai-results').innerHTML, />Main takeaway<\/h3>/);
+});
+
 test('older structured replies still show the translation and grammar instead of hiding them', () => {
   const render = require('./shipped_engine')().renderPedagogicalBreakdown;
   const html = render({data: {

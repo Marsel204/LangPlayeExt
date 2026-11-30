@@ -590,7 +590,7 @@ function startLocalRouter(endpoint) {
 }
 
 // Use the same saved endpoint, permissions and credentials for all AI calls.
-async function call9RouterAi(messages, isJson = false) {
+async function call9RouterAi(messages, isJson = false, {sentenceExplanation = false} = {}) {
   const config = await chrome.storage.local.get(['linguaplay_9router_url', 'linguaplay_9router_key', 'linguaplay_9router_model', 'linguaplay_9router_effort', 'linguaplay_9router_token_budget']);
   const endpoint = new URL((config.linguaplay_9router_url || 'http://127.0.0.1:20128/v1').trim());
   if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
@@ -617,7 +617,11 @@ async function call9RouterAi(messages, isJson = false) {
     max_completion_tokens: Number.isInteger(config.linguaplay_9router_token_budget) && config.linguaplay_9router_token_budget >= 512 && config.linguaplay_9router_token_budget <= 16384 ? config.linguaplay_9router_token_budget : undefined,
     response_format: isJson ? { type: 'json_object' } : undefined
   });
-  const send = () => fetch(endpoint.href, {method: 'POST', headers, body, signal: AbortSignal.timeout(30000)});
+  let signal;
+  const send = () => {
+    signal = AbortSignal.timeout(sentenceExplanation ? 120000 : 30000);
+    return fetch(endpoint.href, {method: 'POST', headers, body, signal});
+  };
   let response;
   try {
     response = await send();
@@ -629,7 +633,10 @@ async function call9RouterAi(messages, isJson = false) {
     await startLocalRouter(endpoint);
     response = await send();
   }
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch(() => {
+    if (sentenceExplanation && signal.aborted) throw signal.reason;
+    return {};
+  });
   if (!response.ok) {
     throw new Error(data.error?.message || `9Router returned status ${response.status}`);
   }
@@ -1663,16 +1670,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'CALL_9ROUTER_AI') {
     (async () => {
+      const sentenceExplanation = request.isJson === true && request.sentenceExplanation === true;
+      let keepAlive;
       try {
         if (sender.id !== chrome.runtime.id) throw new Error('Untrusted request');
         if (!Array.isArray(request.messages) || request.messages.length === 0 ||
             !request.messages.every(message => message && ['system', 'user', 'assistant'].includes(message.role) && typeof message.content === 'string')) {
           throw new Error('Invalid chat messages');
         }
-        const content = await call9RouterAi(request.messages, request.isJson);
+        if (sentenceExplanation) {
+          // Reset Chrome's worker idle timer while the router generates the full explanation.
+          keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
+        }
+        const content = await call9RouterAi(request.messages, request.isJson, {sentenceExplanation});
         sendResponse({ success: true, content });
       } catch (error) {
-        sendResponse({ success: false, error: error.message });
+        const message = sentenceExplanation && error.name === 'TimeoutError'
+          ? 'The model took more than 2 minutes to explain this sentence. Try again or choose a faster model in Settings.'
+          : error.message;
+        sendResponse({ success: false, error: message });
+      } finally {
+        if (keepAlive !== undefined) clearInterval(keepAlive);
       }
     })();
     return true;
