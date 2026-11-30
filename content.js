@@ -1538,7 +1538,11 @@
     if (changes.linguaplay_sentence_meaning) { sentenceMeaningEnabled = changes.linguaplay_sentence_meaning.newValue !== false; updateCaptionTranslation(renderedSentence); }
     if (changes.linguaplay_caption_opacity) {
       const value = changes.linguaplay_caption_opacity.newValue;
-      if (Number.isInteger(value) && value >= 0 && value <= 100) { captionOpacity = value; updateCaptionAppearance(); }
+      if (Number.isInteger(value) && value >= 0 && value <= 100) {
+        captionOpacity = value;
+        updateCaptionAppearance();
+        updateCaptionOpacityControls();
+      }
     }
     if (changes.linguaplay_caption_size) {
       captionSize = validCaptionSize(changes.linguaplay_caption_size.newValue) ? changes.linguaplay_caption_size.newValue : 100;
@@ -2761,8 +2765,7 @@ Respond in JSON only:
     current.textContent = subtitleTimeline.length ? (subtitleSourceName || 'Current subtitles') + ' · ' + subtitleTimeline.length + ' cues' : 'No subtitle file loaded. You can also import a local file.';
     document.getElementById('lp-jimaku-offset').value = timingOffset.toFixed(1);
     document.getElementById('lp-caption-meaning').checked = sentenceMeaningEnabled;
-    document.getElementById('lp-caption-opacity').value = String(captionOpacity);
-    document.getElementById('lp-caption-opacity-value').textContent = captionOpacity + '%';
+    updateCaptionOpacityControls();
     updateCaptionSizeControls();
     updateCaptionPositionControls();
     updateWatchModeControls();
@@ -2909,7 +2912,7 @@ Respond in JSON only:
       chrome.storage.local.set({linguaplay_sentence_meaning: sentenceMeaningEnabled}); updateCaptionTranslation(renderedSentence);
     });
     el('lp-caption-opacity').addEventListener('input', event => {
-      captionOpacity = Number(event.target.value); updateCaptionAppearance(); el('lp-caption-opacity-value').textContent = captionOpacity + '%';
+      captionOpacity = Number(event.target.value); updateCaptionAppearance(); updateCaptionOpacityControls();
       chrome.storage.local.set({linguaplay_caption_opacity: captionOpacity});
     });
     el('lp-caption-size').addEventListener('input', event => {
@@ -2976,6 +2979,13 @@ Respond in JSON only:
       overlay.style.setProperty('--langplay-caption-y', (100 - captionPosition.vertical) + '%');
       playerUI.appliedCaptionY = captionPosition.vertical;
     }
+  }
+
+  function updateCaptionOpacityControls() {
+    const slider = document.getElementById('lp-caption-opacity');
+    const output = document.getElementById('lp-caption-opacity-value');
+    if (slider && slider.value !== String(captionOpacity)) slider.value = String(captionOpacity);
+    if (output && output.textContent !== captionOpacity + '%') output.textContent = captionOpacity + '%';
   }
 
   function validCaptionPosition(value) {

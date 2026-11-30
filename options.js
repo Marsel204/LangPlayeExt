@@ -170,6 +170,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const readingMode = document.getElementById('reading-mode');
   const jimakuKey = document.getElementById('jimaku-key');
   const sentenceMeaning = document.getElementById('sentence-meaning');
+  const captionFields = {
+    horizontal: document.getElementById('caption-horizontal'),
+    vertical: document.getElementById('caption-vertical'),
+    opacity: document.getElementById('caption-opacity')
+  };
   const cardScreenshot = document.getElementById('card-screenshot');
   const cardAudio = document.getElementById('card-audio');
   const ankiCardFields = {
@@ -203,6 +208,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const saveToast = document.getElementById('save-toast');
   const saveState = document.getElementById('settings-save-state');
   let savedFormState = null;
+  let savedCaptionAppearance;
+  const captionEditsDuringSave = new Set();
   let isSaving = false;
   let saveError = null;
   let routerModelIds = new Set();
@@ -292,6 +299,8 @@ document.addEventListener('DOMContentLoaded', () => {
     'linguaplay_reading_mode',
     'linguaplay_jimaku_key',
     'linguaplay_sentence_meaning',
+    'linguaplay_caption_position',
+    'linguaplay_caption_opacity',
     'linguaplay_card_screenshot',
     'linguaplay_card_audio',
     'linguaplay_anki_card_settings',
@@ -309,6 +318,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (res.linguaplay_reading_mode) readingMode.value = res.linguaplay_reading_mode;
     if (res.linguaplay_jimaku_key) jimakuKey.value = res.linguaplay_jimaku_key;
     sentenceMeaning.checked = res.linguaplay_sentence_meaning !== false;
+    applySavedCaptionAppearance({
+      ...normalizeCaptionPosition(res.linguaplay_caption_position),
+      opacity: normalizeCaptionOpacity(res.linguaplay_caption_opacity)
+    });
     cardScreenshot.checked = res.linguaplay_card_screenshot !== false;
     cardAudio.checked = res.linguaplay_card_audio !== false;
     applyCardSettingsToForm(res.linguaplay_anki_card_settings);
@@ -323,14 +336,70 @@ document.addEventListener('DOMContentLoaded', () => {
     void checkRouter(true, false);
   });
 
+  function isCaptionPercent(value) {
+    return Number.isInteger(value) && value >= 0 && value <= 100;
+  }
+
+  function normalizeCaptionPosition(value) {
+    return isCaptionPercent(value?.horizontal) && isCaptionPercent(value?.vertical)
+      ? { horizontal: value.horizontal, vertical: value.vertical }
+      : { horizontal: 50, vertical: 0 };
+  }
+
+  function normalizeCaptionOpacity(value) {
+    return isCaptionPercent(value) ? value : 18;
+  }
+
+  function applySavedCaptionAppearance(values) {
+    for (const [name, value] of Object.entries(values)) {
+      const field = captionFields[name];
+      if (!savedCaptionAppearance || (
+        !captionEditsDuringSave.has(name) && Number(field.value) === savedCaptionAppearance[name]
+      )) field.value = value;
+    }
+    savedCaptionAppearance = { ...savedCaptionAppearance, ...values };
+    updateCaptionOutputs();
+  }
+
+  function readCaptionAppearance() {
+    return {
+      horizontal: Number(captionFields.horizontal.value),
+      vertical: Number(captionFields.vertical.value),
+      opacity: Number(captionFields.opacity.value)
+    };
+  }
+
+  function updateCaptionOutputs() {
+    const suffixes = { horizontal: '% from left', vertical: '% from bottom', opacity: '%' };
+    for (const [name, field] of Object.entries(captionFields)) {
+      document.getElementById(`caption-${name}-value`).textContent = field.value + suffixes[name];
+    }
+  }
+
   function formState() {
     return JSON.stringify([routerUrl.value.trim(), routerKey.value.trim(), routerModel.value.trim(), routerEffort.value, routerTokenBudget.value.trim(),
       serverUrl.value.trim(), autoStartServer.checked, ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
       jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked, readCardSettingsFromForm()]);
   }
 
+  function pendingCaptionEdits() {
+    return Object.entries(readCaptionAppearance()).filter(([name, value]) => value !== savedCaptionAppearance?.[name]);
+  }
+
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area !== 'local' || !savedCaptionAppearance) return;
+    const position = changes.linguaplay_caption_position;
+    const opacity = changes.linguaplay_caption_opacity;
+    if (!position && !opacity) return;
+    applySavedCaptionAppearance({
+      ...(position && normalizeCaptionPosition(position.newValue)),
+      ...(opacity && { opacity: normalizeCaptionOpacity(opacity.newValue) })
+    });
+    updateSaveState();
+  });
+
   function updateSaveState() {
-    const dirty = savedFormState !== null && formState() !== savedFormState;
+    const dirty = savedFormState !== null && (formState() !== savedFormState || pendingCaptionEdits().length > 0);
     const text = isSaving ? 'Saving settings…' : saveError ? 'Could not save changes' : dirty ? 'Unsaved changes' : 'No pending changes';
     if (saveState.textContent !== text) saveState.textContent = text;
     saveState.style.color = saveError ? 'var(--status-error)' : dirty ? 'var(--status-busy)' : 'var(--muted)';
@@ -355,6 +424,13 @@ document.addEventListener('DOMContentLoaded', () => {
   autoStartServer.addEventListener('change', formChanged);
   jimakuKey.addEventListener('input', formChanged);
   sentenceMeaning.addEventListener('change', formChanged);
+  for (const [name, field] of Object.entries(captionFields)) {
+    field.addEventListener('input', () => {
+      if (isSaving) captionEditsDuringSave.add(name);
+      updateCaptionOutputs();
+      formChanged();
+    });
+  }
   cardScreenshot.addEventListener('change', formChanged);
   cardAudio.addEventListener('change', formChanged);
   for (const field of [serverUrl, ankiDeck, ankiConnectUrl]) field.addEventListener('input', formChanged);
@@ -411,11 +487,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   saveSettingsBtn.addEventListener('click', async () => {
-    if (isSaving) return;
+    if (isSaving || !savedCaptionAppearance) return;
     isSaving = true;
     saveError = null;
     updateSaveState();
     const submittedFormState = formState();
+    const captionEdits = Object.fromEntries(pendingCaptionEdits());
     let submittedValues;
     try {
       const endpoint = getRouterEndpoint();
@@ -443,15 +520,30 @@ document.addEventListener('DOMContentLoaded', () => {
       saveToast.textContent = `${error.message}`;
       saveToast.classList.add('show');
       isSaving = false;
+      captionEditsDuringSave.clear();
       saveError = error.message;
       updateSaveState();
       return;
     }
+    if ('horizontal' in captionEdits || 'vertical' in captionEdits) {
+      submittedValues.linguaplay_caption_position = {
+        horizontal: captionEdits.horizontal ?? savedCaptionAppearance.horizontal,
+        vertical: captionEdits.vertical ?? savedCaptionAppearance.vertical
+      };
+    }
+    if ('opacity' in captionEdits) submittedValues.linguaplay_caption_opacity = captionEdits.opacity;
     chrome.storage.local.set(submittedValues, () => {
       const error = chrome.runtime?.lastError;
       isSaving = false;
       saveError = error ? error.message : null;
-      if (!error) savedFormState = submittedFormState;
+      if (!error) {
+        savedFormState = submittedFormState;
+        applySavedCaptionAppearance({
+          ...submittedValues.linguaplay_caption_position,
+          ...('opacity' in captionEdits && { opacity: captionEdits.opacity })
+        });
+      }
+      captionEditsDuringSave.clear();
       updateSaveState();
       saveToast.textContent = error ? `Settings write failed: ${error.message}` : 'Settings saved successfully.';
       saveToast.classList.add('show');

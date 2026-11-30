@@ -99,6 +99,8 @@ You can keep using fallback subtitle readings without this backend. Remote parse
 
 Click **Save Settings** after changing the default. You can also switch modes from the YouTube toolbar during playback.
 
+Under **Reading → Subtitle appearance**, adjust **Horizontal position**, **Vertical position**, and **Background opacity**, then click **Save Settings** to apply the changes to open players. The default is bottom-center at 18% opacity. Set opacity to 0% for a clear background with readable subtitle text.
+
 **Stored Flashcard Collection** shows the number of cards saved in this browser's extension storage. **Export TSV File** downloads a file for later import. **Clear Cards** asks for confirmation before removing the local collection; it does not delete notes already added to Anki. Export first if you want to keep a copy.
 
 ## 6. Review vocabulary and JLPT grammar progress
