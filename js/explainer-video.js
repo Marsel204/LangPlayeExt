@@ -54,6 +54,170 @@
     return s.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
   }
 
+  function trimToSentenceBoundary(text, maxLen) {
+    const s = cleanText(text);
+    if (!s || s.length <= maxLen) return s;
+    const slice = s.slice(0, maxLen + 1);
+    const minCut = Math.floor(maxLen * 0.45);
+    let best = -1;
+    for (let i = slice.length - 1; i >= minCut; i--) {
+      const ch = slice[i];
+      if ((ch === '.' || ch === '!' || ch === '?') && (i + 1 >= slice.length || /\s/.test(slice[i + 1]))) {
+        best = i + 1;
+        break;
+      }
+      if (ch === '。' || ch === '！' || ch === '？') {
+        best = i + 1;
+        break;
+      }
+    }
+    if (best > 0) return slice.slice(0, best).trim();
+    const lastSpace = slice.lastIndexOf(' ', maxLen - 1);
+    if (lastSpace >= minCut) return slice.slice(0, lastSpace).trimEnd() + '…';
+    return truncate(s, maxLen);
+  }
+
+  function stripMarkdownForExplainer(raw) {
+    if (typeof raw !== 'string') return { paragraphs: [], plainText: '' };
+    const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+    const paragraphs = [];
+    for (const rawLine of lines) {
+      let line = rawLine.trim();
+      if (!line) continue;
+      // Drop Markdown horizontal rules (---, ***, ___) and table separator rows like | --- | --- |
+      if (/^([-*_])(?:\s*\1){2,}$/.test(line)) continue;
+      if (/^\|?[\s:-]+\|[\s|:-]*$/.test(line)) continue;
+      // Convert table rows into readable key/value text
+      if (line.startsWith('|') && line.endsWith('|')) {
+        const cells = line.slice(1, -1).split('|').map(c => c.trim()).filter(Boolean);
+        line = cells.join(': ');
+      }
+      // Strip headings, blockquotes, and normalize list bullets
+      line = line.replace(/^#{1,6}\s+/, '').replace(/^>\s?/, '');
+      const isBullet = /^[-*•]\s+/.test(line);
+      if (isBullet) line = line.replace(/^[-*•]\s+/, '');
+      // Remove inline Markdown syntax without disturbing plain underscores inside words
+      line = line
+        .replace(/\[([^\]]+)\]\((?:https?:\/\/|\/)[^)]+\)/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/__([^_]+)__/g, '$1')
+        .replace(/(^|[\s(「『"'])\*([^*\n]+)\*(?=$|[\s).,!?:;」』"'])/g, '$1$2')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!line) continue;
+      paragraphs.push(isBullet ? `• ${line}` : line);
+    }
+
+    const spokenParts = paragraphs.map(p => {
+      const bare = p.replace(/^•\s*/, '').trim();
+      if (!bare) return '';
+      return /[.!?。！？]$/.test(bare) ? bare : `${bare}.`;
+    }).filter(Boolean);
+
+    return {
+      paragraphs,
+      plainText: cleanText(spokenParts.join(' ')),
+    };
+  }
+
+  const ENGLISH_ROMAJI_STOPWORDS = new Set([
+    'are', 'and', 'but', 'can', 'for', 'has', 'her', 'his', 'how', 'its', 'may',
+    'not', 'now', 'one', 'our', 'out', 'she', 'the', 'too', 'two', 'use', 'was',
+    'way', 'who', 'why', 'you', 'all', 'any', 'did', 'had', 'let', 'man', 'men',
+    'new', 'old', 'own', 'say', 'see', 'try', 'yes', 'yet', 'ago', 'end', 'far',
+    'get', 'got', 'hit', 'key', 'lot', 'put', 'ran', 'run', 'set', 'ten', 'top',
+    'make', 'made', 'more', 'most', 'much', 'must', 'name', 'near', 'need',
+    'same', 'some', 'take', 'tell', 'than', 'that', 'them', 'then', 'they',
+    'this', 'time', 'tone', 'very', 'want', 'well', 'were', 'what', 'when',
+    'will', 'with', 'word', 'work', 'here', 'form', 'used', 'mean', 'case',
+    'part', 'verb', 'noun', 'line', 'only', 'also', 'into', 'from', 'have',
+    'like', 'just', 'over', 'such', 'your', 'about', 'after', 'could', 'sense',
+  ]);
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function matchTokensInText(tokens, text) {
+    if (!text) return [];
+    const matched = [];
+    for (const tok of tokens) {
+      if (tok.isPunct) continue;
+      const surface = tok.surface;
+      const base = tok.baseForm;
+      let hit = false;
+      if (surface.length >= 2 && text.includes(surface)) {
+        hit = true;
+      } else if (base && base.length >= 2 && text.includes(base)) {
+        hit = true;
+      } else if (surface.length === 1) {
+        if (/[\u4e00-\u9fff]/.test(surface) && text.includes(surface)) {
+          hit = true;
+        } else {
+          // Single kana particle/token: match when bounded by spaces, punctuation, quotes, or Latin text
+          const boundaryRe = new RegExp(`(?:^|[^\\u3040-\\u30ff\\u3400-\\u9fff])${escapeRegExp(surface)}(?:$|[^\\u3040-\\u30ff\\u3400-\\u9fff])`);
+          if (boundaryRe.test(text)) hit = true;
+        }
+      }
+      if (!hit && tok.romaji && tok.romaji.length >= 3) {
+        const lowerRomaji = tok.romaji.toLowerCase();
+        if (!ENGLISH_ROMAJI_STOPWORDS.has(lowerRomaji)) {
+          const romajiRe = new RegExp(`\\b${escapeRegExp(lowerRomaji)}\\b`, 'i');
+          if (romajiRe.test(text)) hit = true;
+        }
+      }
+      if (hit) matched.push(tok.index);
+    }
+    return matched;
+  }
+
+  function findQaHighlightTokenIndices(tokens, sentence, question, answer) {
+    const contentTokens = tokens.filter(t => !t.isPunct);
+    if (!contentTokens.length) return [];
+    const stripSentence = (txt) => (sentence && sentence.length >= 4 ? txt.split(sentence).join(' ') : txt);
+    const qHits = matchTokensInText(tokens, stripSentence(question));
+    if (qHits.length > 0 && qHits.length <= Math.max(2, Math.ceil(contentTokens.length * 0.65))) {
+      return qHits;
+    }
+    const aHits = matchTokensInText(tokens, stripSentence(answer));
+    if (aHits.length > 0 && aHits.length <= Math.max(2, Math.ceil(contentTokens.length * 0.65))) {
+      return aHits;
+    }
+    return [];
+  }
+
+  function normalizeQaItems(rawInput, tokens, sentence) {
+    if (!Array.isArray(rawInput) || !rawInput.length) return [];
+    const pairs = [];
+    for (const item of rawInput) {
+      if (!item || typeof item !== 'object') continue;
+      const q = cleanText(item.question);
+      const a = typeof item.answer === 'string' ? item.answer.trim() : '';
+      const pending = Boolean(item.pending && !a);
+      if (!q || (!a && !pending)) continue;
+      pairs.push({ question: q, answer: a, pending });
+    }
+
+    // Keep the most recent 3 Q&A exchanges so the newest question is always covered
+    const recent = pairs.slice(-3);
+    return recent.map(item => {
+      const cleanedAnswer = item.pending ? { paragraphs: [], plainText: '' } : stripMarkdownForExplainer(item.answer);
+      const plainAnswer = cleanedAnswer.plainText;
+      const pending = item.pending || !plainAnswer;
+      const questionDisplay = truncate(item.question, 140);
+      return {
+        question: questionDisplay,
+        rawQuestion: item.question,
+        answer: truncate(plainAnswer, 420),
+        answerParagraphs: cleanedAnswer.paragraphs.slice(0, 6),
+        ttsAnswer: trimToSentenceBoundary(plainAnswer, 260),
+        pending,
+        highlightTokenIndices: findQaHighlightTokenIndices(tokens, sentence, item.question, plainAnswer),
+      };
+    });
+  }
+
   function normalizeTokens(sentence, rawTokens, aiWordMap, selectedWord) {
     const text = cleanText(sentence);
     const list = Array.isArray(rawTokens) && rawTokens.length
@@ -456,7 +620,15 @@
     // Scene 4: Vocabulary Spotlight Cards
     const vocab = selectVocabCards(tokens, primaryGrammar, aiPhrases, selectedWord);
 
-    // Scene 5: Natural Meaning & Takeaway
+    // Optional Scene 5: Sensei Q&A (from "Ask about this sentence")
+    const qa = normalizeQaItems(input.qaItems, tokens, sentence);
+    const qaBaseDurations = qa.map(item => (
+      item.pending
+        ? 4.2
+        : Number(clamp(2.4 + (item.question.length + Math.min(260, item.answer.length)) * 0.02, 4.6, 7.6).toFixed(2))
+    ));
+
+    // Final Scene: Natural Meaning & Takeaway
     const takeaway = truncate(
       cleanText(ai?.main_takeaway)
       || (primaryGrammar ? `${primaryGrammar.pattern} = ${primaryGrammar.meaning.split(';')[0]}` : '')
@@ -471,7 +643,7 @@
       takeaway,
     };
 
-    // Scene timeline (tight, rhythmic ~18.5s total)
+    // Scene timeline (~18.5s base, expanded cleanly when Q&A items are present)
     const vocabDur = Math.max(3.6, vocab.length * 1.75);
     const s0Start = 0.0;
     const s0End = 3.1;
@@ -481,16 +653,26 @@
     const s2End = s2Start + 4.8;
     const s3Start = s2End;
     const s3End = s3Start + vocabDur;
-    const s4Start = s3End;
-    const s4End = s4Start + 3.8;
 
     const scenes = [
       { id: 'hook', label: 'Listen', start: s0Start, end: s0End },
       { id: 'focus', label: 'Spotlight', start: s1Start, end: s1End },
       { id: 'grammar', label: 'Grammar', start: s2Start, end: s2End },
       { id: 'vocab', label: 'Words', start: s3Start, end: s3End },
-      { id: 'recap', label: 'Meaning', start: s4Start, end: s4End },
     ];
+
+    let qaStart = s3End;
+    let qaEnd = s3End;
+    if (qa.length) {
+      const qaDur = qaBaseDurations.reduce((sum, d) => sum + d, 0);
+      qaStart = s3End;
+      qaEnd = Number((qaStart + qaDur).toFixed(2));
+      scenes.push({ id: 'qa', label: 'Q&A', start: qaStart, end: qaEnd });
+    }
+
+    const recapStart = qaEnd;
+    const recapEnd = Number((recapStart + 3.8).toFixed(2));
+    scenes.push({ id: 'recap', label: 'Meaning', start: recapStart, end: recapEnd });
 
     const chimes = [
       [0.20, 659.25, 0.075],
@@ -504,10 +686,18 @@
       const beatT = s3Start + (i * vocabDur) / Math.max(1, vocab.length);
       chimes.push([beatT + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
     }
+    if (qa.length) {
+      let qaCursor = qaStart;
+      for (let i = 0; i < qa.length; i++) {
+        chimes.push([qaCursor + 0.08, 659.25, 0.065]);
+        chimes.push([qaCursor + 0.22, 987.77, 0.055]);
+        qaCursor += qaBaseDurations[i];
+      }
+    }
     chimes.push(
-      [s4Start + 0.10, 659.25, 0.065],
-      [s4Start + 0.24, 880.00, 0.065],
-      [s4Start + 0.38, 1108.73, 0.055]
+      [recapStart + 0.10, 659.25, 0.065],
+      [recapStart + 0.24, 880.00, 0.065],
+      [recapStart + 0.38, 1108.73, 0.055]
     );
 
     const footerRight = primaryGrammar
@@ -519,7 +709,7 @@
       height: HEIGHT,
       fps: FPS,
       aspectRatio: ASPECT_RATIO,
-      duration: Number(s4End.toFixed(2)),
+      duration: Number(recapEnd.toFixed(2)),
       readingStyle,
       sentence,
       badges,
@@ -527,6 +717,8 @@
       focus,
       grammar,
       vocab,
+      qa,
+      qaBaseDurations,
       finale,
       scenes,
       chimes,
@@ -792,10 +984,45 @@
     ctx.restore();
   }
 
+  function getQaSlotBounds(script, sQa, idx) {
+    if (!sQa || !Array.isArray(script.qa) || !script.qa.length) {
+      return { start: 0, end: 0, answerStart: 0.45 };
+    }
+    if (Array.isArray(script.qaTimings) && script.qaTimings.length === script.qa.length) {
+      const slot = script.qaTimings[idx] || script.qaTimings[0];
+      return {
+        start: slot.start,
+        end: slot.end,
+        answerStart: typeof slot.answerStart === 'number' ? slot.answerStart : (slot.start + 0.45),
+      };
+    }
+    const baseDurs = Array.isArray(script.qaBaseDurations) && script.qaBaseDurations.length === script.qa.length
+      ? script.qaBaseDurations
+      : script.qa.map(() => 5.0);
+    const totalWeight = baseDurs.reduce((sum, d) => sum + Math.max(0.5, d), 0) || 1;
+    const totalDur = Math.max(0.1, sQa.end - sQa.start);
+    let cursor = sQa.start;
+    for (let i = 0; i < script.qa.length; i++) {
+      const slotDur = (Math.max(0.5, baseDurs[i]) / totalWeight) * totalDur;
+      const slotEnd = i === script.qa.length - 1 ? sQa.end : cursor + slotDur;
+      if (i === idx) {
+        return { start: cursor, end: slotEnd, answerStart: cursor + 0.48 };
+      }
+      cursor = slotEnd;
+    }
+    return { start: sQa.start, end: sQa.end, answerStart: sQa.start + 0.48 };
+  }
+
   function renderExplainerFrame(ctx, script, timeSec) {
     if (!ctx || !script) return;
     const t = clamp(Number(timeSec) || 0, 0, script.duration);
-    const [s0, s1, s2, s3, s4] = script.scenes;
+    const findScene = (id, fallbackIdx) => script.scenes.find(sc => sc.id === id) || script.scenes[fallbackIdx] || null;
+    const s0 = findScene('hook', 0);
+    const s1 = findScene('focus', 1);
+    const s2 = findScene('grammar', 2);
+    const s3 = findScene('vocab', 3);
+    const sQa = script.scenes.find(sc => sc.id === 'qa') || null;
+    const s4 = script.scenes.find(sc => sc.id === 'recap') || script.scenes[script.scenes.length - 1];
 
     ctx.save();
     drawBackground(ctx, t);
@@ -826,12 +1053,15 @@
 
     const heroIntro = easeOutCubic(clamp((t - 0.06) / 0.46));
 
-    // Determine active token highlights for current time
-    const activeMode = t < s1.start ? 'hook'
-      : t < s2.start ? 'focus'
-      : t < s3.start ? 'grammar'
-      : t < s4.start ? 'vocab'
-      : 'recap';
+    // Determine active scene and token highlights for current time
+    let activeScene = script.scenes[script.scenes.length - 1];
+    for (let i = 0; i < script.scenes.length; i++) {
+      if (t < script.scenes[i].end || i === script.scenes.length - 1) {
+        activeScene = script.scenes[i];
+        break;
+      }
+    }
+    const activeMode = activeScene ? activeScene.id : 'recap';
 
     let sweepTokenIdx = -1;
     const hookNarration = Array.isArray(script.narration) ? script.narration.find(c => c.id === 'hook-sentence') : null;
@@ -865,6 +1095,14 @@
       } else {
         const rel = clamp((t - s3.start) / Math.max(0.1, s3.end - s3.start));
         activeVocabIdx = Math.min(script.vocab.length - 1, Math.floor(rel * script.vocab.length));
+      }
+    }
+
+    let activeQaIdx = 0;
+    if (activeMode === 'qa' && sQa && Array.isArray(script.qa) && script.qa.length) {
+      for (let i = 0; i < script.qa.length; i++) {
+        const bounds = getQaSlotBounds(script, sQa, i);
+        if (t >= bounds.start) activeQaIdx = i;
       }
     }
 
@@ -992,6 +1230,21 @@
             tokScale = 1.05;
           } else {
             alpha *= 0.30;
+          }
+        } else if (activeMode === 'qa') {
+          const activeQa = Array.isArray(script.qa) ? script.qa[activeQaIdx] : null;
+          const hits = activeQa?.highlightTokenIndices;
+          if (Array.isArray(hits) && hits.length) {
+            if (hits.includes(tok.index)) {
+              boxFill = 'rgba(16, 185, 129, 0.22)';
+              boxStroke = 'rgba(52, 211, 153, 0.82)';
+              glowColor = 'rgba(16, 185, 129, 0.38)';
+              jpColor = '#d1fae5';
+              yOffset -= 3;
+              tokScale = 1.04;
+            } else {
+              alpha *= 0.36;
+            }
           }
         }
 
@@ -1180,6 +1433,8 @@
       drawSceneGrammar(ctx, script, t, s2, lowerX, lowerTop, lowerW);
     } else if (activeMode === 'vocab') {
       drawSceneVocab(ctx, script, t, s3, lowerX, lowerTop, lowerW, activeVocabIdx);
+    } else if (activeMode === 'qa' && sQa) {
+      drawSceneQa(ctx, script, t, sQa, lowerX, lowerTop, lowerW, activeQaIdx);
     } else {
       drawSceneRecap(ctx, script, t, s4, lowerX, lowerTop, lowerW);
     }
@@ -1222,9 +1477,12 @@
     ctx.font = `500 17px ${FONT_UI}`;
     ctx.fillStyle = 'rgba(203, 213, 225, 0.65)';
     ctx.textAlign = 'center';
-    const sub = script.grammar.kind === 'jlpt'
-      ? `Spotting ${script.grammar.level} ${script.grammar.pattern}…`
-      : 'Breaking down the key words…';
+    const qaCount = Array.isArray(script.qa) ? script.qa.length : 0;
+    const sub = qaCount > 0
+      ? (qaCount > 1 ? 'Breaking down the line + answering your questions…' : 'Breaking down the line + answering your question…')
+      : (script.grammar.kind === 'jlpt'
+        ? `Spotting ${script.grammar.level} ${script.grammar.pattern}…`
+        : 'Breaking down the key words…');
     ctx.fillText(sub, WIDTH / 2, y + pillH + 34);
     ctx.restore();
   }
@@ -1563,6 +1821,164 @@
     ctx.restore();
   }
 
+  function wrapAnswerParagraphs(ctx, paragraphs, fallbackText, maxWidth, maxLines) {
+    const blocks = Array.isArray(paragraphs) && paragraphs.length ? paragraphs : (fallbackText ? [fallbackText] : []);
+    const allLines = [];
+    for (let b = 0; b < blocks.length; b++) {
+      if (allLines.length >= maxLines) break;
+      const remaining = maxLines - allLines.length;
+      const blockText = cleanText(blocks[b]);
+      if (!blockText) continue;
+      const hasMoreBlocks = b < blocks.length - 1;
+      const wrapped = wrapCanvasText(ctx, blockText, maxWidth, remaining);
+      for (const ln of wrapped) {
+        allLines.push(ln);
+      }
+      if (hasMoreBlocks && allLines.length >= maxLines) {
+        let last = allLines[allLines.length - 1];
+        if (!last.endsWith('…')) {
+          while (last.length > 1 && ctx.measureText(last + '…').width > maxWidth) {
+            last = last.slice(0, -1).trimEnd();
+          }
+          allLines[allLines.length - 1] = last + '…';
+        }
+        break;
+      }
+    }
+    return allLines;
+  }
+
+  function drawSceneQa(ctx, script, t, sQa, x, topY, w, activeQaIdx) {
+    const qaList = Array.isArray(script.qa) ? script.qa : [];
+    const item = qaList[activeQaIdx] || qaList[0];
+    if (!item) return;
+
+    const bounds = getQaSlotBounds(script, sQa, activeQaIdx);
+    const fadeIn = easeOutCubic(clamp((t - (bounds.start + 0.08)) / 0.42));
+    const fadeOut = 1 - easeOutCubic(clamp((t - (bounds.end - 0.30)) / 0.30));
+    const op = fadeIn * fadeOut;
+    if (op <= 0.01) return;
+
+    ctx.save();
+    ctx.globalAlpha = op;
+    const y = topY + 12 + lerp(22, 0, fadeIn);
+    const maxBottom = HEIGHT - 84;
+    const maxCardH = Math.max(280, maxBottom - y);
+
+    // Measure question lines inside the top callout box
+    const qBoxPadX = 28;
+    const qBoxW = w - qBoxPadX * 2;
+    const qBadgeW = 36;
+    const qTextX = x + qBoxPadX + 16 + qBadgeW + 14;
+    const qTextMaxW = qBoxW - (16 + qBadgeW + 14 + 18);
+    ctx.font = `700 22px ${FONT_JP}`;
+    const qLines = wrapCanvasText(ctx, item.question, qTextMaxW, 3);
+    const qLineH = 30;
+    const qBoxH = Math.max(66, qLines.length * qLineH + 26);
+
+    // Measure answer lines within remaining vertical budget
+    const headerH = 56;
+    const answerHeaderH = 44;
+    const bottomPad = 28;
+    const fixedH = headerH + qBoxH + 22 + answerHeaderH + bottomPad;
+    const answerLineH = 30;
+    const availableAnswerH = Math.max(answerLineH * 2, maxCardH - fixedH);
+    const maxAnswerLines = clamp(Math.floor(availableAnswerH / answerLineH), 2, 10);
+
+    ctx.font = `500 20px ${FONT_JP}`;
+    const answerLines = item.pending
+      ? ['Sensei is answering your question…']
+      : wrapAnswerParagraphs(ctx, item.answerParagraphs, item.answer, w - 74, maxAnswerLines);
+
+    const answerBlockH = Math.max(answerLineH * 2, answerLines.length * answerLineH);
+    const cardH = Math.min(maxCardH, fixedH + answerBlockH);
+
+    // Outer frosted glass card with emerald Q&A accent
+    fillStrokeRoundRect(ctx, x, y, w, cardH, 26, 'rgba(22, 25, 36, 0.90)', 'rgba(52, 211, 153, 0.44)', 1.5);
+
+    // Top eyebrow + optional multi-question counter badge
+    ctx.font = `800 13px ${FONT_UI}`;
+    ctx.fillStyle = '#6ee7b7';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('ASK ABOUT THIS SENTENCE · Q&A', x + 30, y + 26);
+
+    if (qaList.length > 1) {
+      const countText = `${activeQaIdx + 1} / ${qaList.length}`;
+      ctx.font = `700 12px ${FONT_UI}`;
+      const cw = ctx.measureText(countText).width + 22;
+      const cx = x + w - 28 - cw;
+      fillStrokeRoundRect(ctx, cx, y + 20, cw, 26, 13, 'rgba(16, 185, 129, 0.20)', 'rgba(52, 211, 153, 0.46)', 1.1);
+      ctx.fillStyle = '#a7f3d0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(countText, cx + cw / 2, y + 33.5);
+    }
+
+    // Question box
+    const qBoxY = y + headerH;
+    fillStrokeRoundRect(ctx, x + qBoxPadX, qBoxY, qBoxW, qBoxH, 18, 'rgba(16, 185, 129, 0.13)', 'rgba(52, 211, 153, 0.34)', 1.2);
+    fillStrokeRoundRect(ctx, x + qBoxPadX + 16, qBoxY + 15, qBadgeW, 36, 10, 'rgba(16, 185, 129, 0.28)', 'rgba(110, 231, 183, 0.50)', 1.2);
+    ctx.font = `800 17px ${FONT_UI}`;
+    ctx.fillStyle = '#a7f3d0';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Q', x + qBoxPadX + 16 + qBadgeW / 2, qBoxY + 33.5);
+
+    ctx.font = `700 22px ${FONT_JP}`;
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const qTextStartY = qBoxY + Math.max(13, (qBoxH - qLines.length * qLineH) / 2);
+    qLines.forEach((ln, idx) => {
+      ctx.fillText(ln, qTextX, qTextStartY + idx * qLineH);
+    });
+
+    // Answer reveal (synced with narration when qaTimings exist, or smooth beat after question)
+    const hasNarrationTiming = Array.isArray(script.qaTimings) && script.qaTimings.length === qaList.length;
+    const answerRevealAt = hasNarrationTiming ? bounds.answerStart : Math.min(bounds.answerStart, bounds.start + 1.4);
+    const ansIn = easeOutCubic(clamp((t - answerRevealAt) / 0.40));
+    if (ansIn > 0.01) {
+      const ansTopY = qBoxY + qBoxH + 22 + lerp(10, 0, ansIn);
+      ctx.save();
+      ctx.globalAlpha = op * ansIn;
+
+      // Vertical accent bar alongside answer
+      const barH = Math.max(46, answerHeaderH - 12 + answerLines.length * answerLineH);
+      fillStrokeRoundRect(ctx, x + 30, ansTopY, 4.5, barH, 2.5, item.pending ? '#6ee7b7' : '#c4b5fd', null);
+
+      ctx.font = `800 12px ${FONT_UI}`;
+      ctx.fillStyle = item.pending ? '#6ee7b7' : '#c4b5fd';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(item.pending ? 'SENSEI IS THINKING' : 'SENSEI ANSWER', x + 46, ansTopY + 2);
+
+      const ansBodyY = ansTopY + 28;
+      if (item.pending) {
+        ctx.font = `600 21px ${FONT_UI}`;
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText('Sensei is answering your question…', x + 46, ansBodyY + 4);
+        for (let d = 0; d < 3; d++) {
+          const pulse = 0.35 + 0.65 * Math.abs(Math.sin(t * 4.2 + d * 0.9));
+          ctx.fillStyle = `rgba(110, 231, 183, ${pulse.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(x + 54 + d * 18, ansBodyY + 48, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.font = `500 20px ${FONT_JP}`;
+        ctx.fillStyle = '#e2e8f0';
+        answerLines.forEach((ln, idx) => {
+          ctx.fillText(ln, x + 46, ansBodyY + idx * answerLineH);
+        });
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
   function drawSceneRecap(ctx, script, t, s4, x, topY, w) {
     const fadeIn = easeOutCubic(clamp((t - (s4.start + 0.12)) / 0.50));
     if (fadeIn <= 0.01) return;
@@ -1774,7 +2190,63 @@
       });
     });
 
-    // Scene 4 (recap): full Japanese sentence once more + natural English meaning
+    // Optional Scene (qa): read each answered user question + Sensei's concise answer
+    const qaList = Array.isArray(script.qa) ? script.qa : [];
+    qaList.forEach((item, idx) => {
+      if (!item || item.pending) return;
+      const qEn = cleanEnglishTts(truncate(item.rawQuestion || item.question, 120));
+      if (/[A-Za-z]/.test(qEn)) {
+        pushCue({
+          id: `qa-${idx}-q`,
+          sceneId: 'qa',
+          qaIndex: idx,
+          qaRole: 'question',
+          lang: 'en',
+          text: qEn,
+          speed: 1.0,
+          minOffset: 0.16,
+        });
+      } else if (/[\u3040-\u30ff\u3400-\u9fff]/.test(item.rawQuestion || item.question || '')) {
+        pushCue({
+          id: `qa-${idx}-q`,
+          sceneId: 'qa',
+          qaIndex: idx,
+          qaRole: 'question',
+          lang: 'ja',
+          text: truncate(item.rawQuestion || item.question, 90),
+          speed: 0.95,
+          minOffset: 0.16,
+        });
+      }
+
+      const rawAns = item.ttsAnswer || item.answer || '';
+      const aEn = cleanEnglishTts(rawAns);
+      if (/[A-Za-z]/.test(aEn)) {
+        pushCue({
+          id: `qa-${idx}-a`,
+          sceneId: 'qa',
+          qaIndex: idx,
+          qaRole: 'answer',
+          lang: 'en',
+          text: trimToSentenceBoundary(aEn, 260),
+          speed: 1.02,
+          minOffset: 0.18,
+        });
+      } else if (/[\u3040-\u30ff\u3400-\u9fff]/.test(rawAns)) {
+        pushCue({
+          id: `qa-${idx}-a`,
+          sceneId: 'qa',
+          qaIndex: idx,
+          qaRole: 'answer',
+          lang: 'ja',
+          text: trimToSentenceBoundary(rawAns, 160),
+          speed: 0.95,
+          minOffset: 0.18,
+        });
+      }
+    });
+
+    // Final scene (recap): full Japanese sentence once more + natural English meaning
     pushCue({
       id: 'recap-sentence',
       sceneId: 'recap',
@@ -1801,7 +2273,7 @@
     const specs = buildTtsCueSpecs(script);
     const hasAnyBuffer = specs.some(s => buffersByCueId && buffersByCueId.get(s.id));
     if (!hasAnyBuffer) {
-      return { ...script, narration: [], vocabTimings: null };
+      return { ...script, narration: [], vocabTimings: null, qaTimings: null };
     }
 
     const baseScenes = Array.isArray(script._baseScenes) && script._baseScenes.length >= 5
@@ -1810,6 +2282,7 @@
     const newScenes = [];
     const narration = [];
     let vocabTimings = null;
+    let qaTimings = null;
     let cursorSceneStart = 0;
 
     for (let sIdx = 0; sIdx < baseScenes.length; sIdx++) {
@@ -1851,6 +2324,51 @@
         continue;
       }
 
+      if (baseSc.id === 'qa' && Array.isArray(script.qa) && script.qa.length) {
+        const count = script.qa.length;
+        const baseDurs = Array.isArray(script.qaBaseDurations) && script.qaBaseDurations.length === count
+          ? script.qaBaseDurations
+          : script.qa.map(() => Math.max(4.2, baseDur / count));
+        qaTimings = [];
+        let slotStart = cursorSceneStart;
+
+        for (let qIdx = 0; qIdx < count; qIdx++) {
+          const itemSpecs = sceneSpecs.filter(sp => sp.qaIndex === qIdx);
+          let tCur = slotStart + 0.18;
+          let answerStart = slotStart + 0.48;
+          for (const sp of itemSpecs) {
+            const buf = buffersByCueId.get(sp.id);
+            if (!buf || !(buf.duration > 0)) continue;
+            if (sp.qaRole === 'answer') {
+              answerStart = Math.max(slotStart + 0.35, tCur - 0.10);
+            }
+            narration.push({
+              id: sp.id,
+              sceneId: sp.sceneId,
+              qaIndex: qIdx,
+              lang: sp.lang,
+              text: sp.text,
+              start: Number(tCur.toFixed(3)),
+              duration: buf.duration,
+              buffer: buf,
+            });
+            tCur += buf.duration + 0.22;
+          }
+          const minSlotDur = Math.max(3.6, baseDurs[qIdx] || 4.6);
+          const slotEnd = Math.max(slotStart + minSlotDur, tCur + 0.22);
+          qaTimings.push({
+            start: Number(slotStart.toFixed(3)),
+            end: Number(slotEnd.toFixed(3)),
+            answerStart: Number(answerStart.toFixed(3)),
+          });
+          slotStart = slotEnd;
+        }
+        const sceneEnd = Math.max(cursorSceneStart + baseDur, slotStart + 0.15);
+        newScenes.push({ ...baseSc, start: Number(cursorSceneStart.toFixed(3)), end: Number(sceneEnd.toFixed(3)) });
+        cursorSceneStart = sceneEnd;
+        continue;
+      }
+
       let tCur = cursorSceneStart + (sceneSpecs[0]?.minOffset ?? 0.22);
       let placedAny = false;
       for (const sp of sceneSpecs) {
@@ -1874,38 +2392,54 @@
       cursorSceneStart = sceneEnd;
     }
 
-    const [n0, n1, n2, n3, n4] = newScenes;
+    const findNew = (id, fallbackIdx) => newScenes.find(sc => sc.id === id) || newScenes[fallbackIdx];
+    const nFocus = findNew('focus', 1);
+    const nGrammar = findNew('grammar', 2);
+    const nVocab = findNew('vocab', 3);
+    const nQa = newScenes.find(sc => sc.id === 'qa') || null;
+    const nRecap = newScenes.find(sc => sc.id === 'recap') || newScenes[newScenes.length - 1];
+
     const chimes = [
       [0.20, 659.25, 0.075],
       [0.34, 880.00, 0.055],
-      [n1.start + 0.08, 587.33, 0.065],
-      [n2.start + 0.08, 659.25, 0.075],
-      [n2.start + 0.28, 987.77, 0.065],
-      [n2.start + 0.46, 1318.51, 0.05],
+      [nFocus.start + 0.08, 587.33, 0.065],
+      [nGrammar.start + 0.08, 659.25, 0.075],
+      [nGrammar.start + 0.28, 987.77, 0.065],
+      [nGrammar.start + 0.46, 1318.51, 0.05],
     ];
     if (vocabTimings) {
       for (let i = 0; i < vocabTimings.length; i++) {
         chimes.push([vocabTimings[i].start + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
       }
-    } else {
-      const vocabDur = Math.max(0.1, n3.end - n3.start);
+    } else if (nVocab) {
+      const vocabDur = Math.max(0.1, nVocab.end - nVocab.start);
       for (let i = 0; i < (script.vocab?.length || 0); i++) {
-        chimes.push([n3.start + (i * vocabDur) / Math.max(1, script.vocab.length) + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
+        chimes.push([nVocab.start + (i * vocabDur) / Math.max(1, script.vocab.length) + 0.08, [739.99, 880.0, 987.77][i % 3], 0.055]);
       }
     }
+    if (qaTimings) {
+      for (let i = 0; i < qaTimings.length; i++) {
+        chimes.push([qaTimings[i].start + 0.08, 659.25, 0.065]);
+        chimes.push([qaTimings[i].start + 0.22, 987.77, 0.055]);
+      }
+    } else if (nQa) {
+      chimes.push([nQa.start + 0.08, 659.25, 0.065]);
+      chimes.push([nQa.start + 0.22, 987.77, 0.055]);
+    }
     chimes.push(
-      [n4.start + 0.10, 659.25, 0.065],
-      [n4.start + 0.24, 880.00, 0.065],
-      [n4.start + 0.38, 1108.73, 0.055]
+      [nRecap.start + 0.10, 659.25, 0.065],
+      [nRecap.start + 0.24, 880.00, 0.065],
+      [nRecap.start + 0.38, 1108.73, 0.055]
     );
 
     return {
       ...script,
       _baseScenes: baseScenes,
-      duration: Number(n4.end.toFixed(2)),
+      duration: Number(nRecap.end.toFixed(2)),
       scenes: newScenes,
       chimes,
       vocabTimings,
+      qaTimings,
       narration,
     };
   }

@@ -40,6 +40,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const chromium = process.env.CHROMIUM_PATH || 'chromium';
 const modalScreenshotPath = process.env.LP_EXPLAINER_SCREENSHOT || '';
 const canvasScreenshotPath = process.env.LP_EXPLAINER_CANVAS_PNG || '';
+const qaModalScreenshotPath = process.env.LP_EXPLAINER_QA_MODAL_PNG || '';
+const qaCanvasScreenshotPath = process.env.LP_EXPLAINER_QA_CANVAS_PNG || '';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function until(fn, label, timeout = 20000) {
@@ -142,14 +144,38 @@ try {
   await rpc('Page.enable', {}, sessionId);
   await rpc('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir });
   await rpc('Fetch.enable', { patterns: [{ urlPattern: '*://www.youtube.com/watch*' }, { urlPattern: '*://translate.googleapis.com/*' }] }, sessionId);
-  await rpc('Fetch.enable', { patterns: [{ urlPattern: '*://translate.googleapis.com/*' }] }, workerSession);
+  await rpc('Fetch.enable', { patterns: [{ urlPattern: '*://translate.googleapis.com/*' }, { urlPattern: 'http://127.0.0.1:20128/*' }] }, workerSession);
+
+  await evaluate(workerSession, `chrome.storage.local.set({ linguaplay_9router_url: 'http://127.0.0.1:20128/v1', linguaplay_9router_model: 'test-sensei' })`);
 
   const ttsRequests = [];
+  const senseiCalls = [];
   const sampleWavB64 = makeWavBase64(0.45, 340);
 
   listeners.push(message => {
     if (![sessionId, workerSession].includes(message.sessionId) || message.method !== 'Fetch.requestPaused') return;
     const { requestId, request } = message.params;
+    if (request.url.startsWith('http://127.0.0.1:20128/')) {
+      const postData = request.postData || '';
+      if (postData.includes('Why is を at the end of this sentence?')) {
+        senseiCalls.push(request.url);
+      }
+      const replyBody = JSON.stringify({
+        choices: [{
+          message: {
+            content: postData.includes('Why is を at the end of this sentence?')
+              ? '**を (o)** at the end leaves the final verb unspoken — a poetic, open ending common in lyrics and dramatic dialogue.\n- Literally sets up "a confession only the two of us can understand..." as the object of an implied verb.'
+              : JSON.stringify({ isJapaneseSong: false, trackName: '', artistName: '', animeName: '' }),
+          },
+        }],
+      });
+      rpc('Fetch.fulfillRequest', {
+        requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/json; charset=utf-8' }],
+        body: Buffer.from(replyBody).toString('base64'),
+      }, message.sessionId).catch(() => {});
+      return;
+    }
     if (request.url.includes('translate.googleapis.com/translate_tts')) {
       ttsRequests.push(request.url);
       rpc('Fetch.fulfillRequest', {
@@ -426,7 +452,65 @@ try {
   assert.equal(afterEscape.modalHidden, true, 'Escape must close explainer modal');
   assert.equal(afterEscape.drawerHidden, false, 'Escape must keep Study drawer open');
 
-  console.log(`PASS: Vertical 9:16 Explainer Video verified (${Math.round(metrics.phoneW)}x${Math.round(metrics.phoneH)} preview, ${metrics.canvasW}x${metrics.canvasH} canvas, downloaded ${downloadedFile.name} ${downloadedFile.size}B)`);
+  // Type a question into "Ask about this sentence" WITHOUT pressing Ask, then click "Explainer video"
+  const ttsCountBeforeQa = ttsRequests.length;
+  await evaluate(sessionId, `(() => {
+    const input = document.getElementById('lp-chat-input');
+    input.value = 'Why is を at the end of this sentence?';
+    document.getElementById('lp-explainer-video-btn').click();
+  })()`);
+  await until(() => evaluate(sessionId, `!document.getElementById('lp-explainer-modal').classList.contains('hidden')`), 'Q&A explainer modal opened');
+  await until(() => evaluate(sessionId, `(() => {
+    const scenes = [...document.querySelectorAll('#lp-explainer-scenes button')].map(b => b.textContent);
+    const status = document.getElementById('lp-explainer-status')?.textContent || '';
+    const chatHasAnswer = (document.getElementById('lp-chat-messages')?.textContent || '').includes('open ending');
+    return scenes.length === 6 && scenes[4].includes('Q&A') && chatHasAnswer && status.includes('TTS voiceover & synthesized sound ready');
+  })()`), 'Q&A scene synced with Sensei answer and TTS');
+  assert.equal(senseiCalls.length, 1, 'expected 1 Sensei LLM call for draft question');
+  assert.ok(ttsRequests.length > ttsCountBeforeQa, 'expected Q&A TTS cues to be fetched');
+
+  // Jump to Scene 5 (Q&A) and pause slightly inside the scene so both Question & Sensei Answer are fully revealed
+  await evaluate(sessionId, `(() => {
+    const playBtn = document.getElementById('lp-explainer-play-btn');
+    if (playBtn.textContent === 'Pause') playBtn.click();
+    const scenes = document.querySelectorAll('#lp-explainer-scenes button');
+    if (scenes[4]) scenes[4].click();
+    const scrub = document.getElementById('lp-explainer-scrub');
+    scrub.value = '740';
+    scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await pause(120);
+
+  const qaMetrics = await evaluate(sessionId, `(() => {
+    const canvas = document.getElementById('lp-explainer-canvas');
+    const ctx = canvas.getContext('2d');
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let brightPixels = 0;
+    for (let i = 0; i < data.length; i += 40) {
+      if (data[i] + data[i + 1] + data[i + 2] > 280) brightPixels++;
+    }
+    return {
+      inputAfterOpen: document.getElementById('lp-chat-input').value,
+      sceneLabels: [...document.querySelectorAll('#lp-explainer-scenes button')].map(b => b.textContent),
+      brightPixels,
+      canvasDataUrl: canvas.toDataURL('image/png'),
+    };
+  })()`);
+  assert.equal(qaMetrics.inputAfterOpen, '', 'draft question input must be cleared after auto-submit');
+  assert.equal(qaMetrics.sceneLabels.length, 6);
+  assert.ok(qaMetrics.sceneLabels[4].includes('Q&A'), `expected scene 5 to be Q&A, got ${qaMetrics.sceneLabels[4]}`);
+  assert.ok(qaMetrics.brightPixels > 500, `Q&A canvas should render visible graphics (brightPixels=${qaMetrics.brightPixels})`);
+
+  if (qaModalScreenshotPath) {
+    const shot = await rpc('Page.captureScreenshot', { format: 'png' }, sessionId);
+    await writeFile(qaModalScreenshotPath, Buffer.from(shot.data, 'base64'));
+  }
+  if (qaCanvasScreenshotPath) {
+    const b64 = qaMetrics.canvasDataUrl.replace(/^data:image\/png;base64,/, '');
+    await writeFile(qaCanvasScreenshotPath, Buffer.from(b64, 'base64'));
+  }
+
+  console.log(`PASS: Vertical 9:16 Explainer Video + Q&A verified (${Math.round(metrics.phoneW)}x${Math.round(metrics.phoneH)} preview, ${metrics.canvasW}x${metrics.canvasH} canvas, ${qaMetrics.sceneLabels.length} Q&A scenes, downloaded ${downloadedFile.name} ${downloadedFile.size}B)`);
 } finally {
   ws?.close();
   browser.kill('SIGTERM');

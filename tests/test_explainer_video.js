@@ -1221,3 +1221,213 @@ test('S6/S8: partial preview narration finishing during export retry is kept on 
   assert.ok(startedScripts.at(-1).narration.some(c => c.lang === 'ja'), 'S6: cancelling export retry must retain preview Japanese narration finished during export');
   assert.ok(startedOffsets.at(-1) > 5, `S8: playhead must stay near scrubbed ~50% position, got ${startedOffsets.at(-1)}`);
 });
+
+test('buildExplainerScript adds Q&A scene, strips Markdown, highlights referenced tokens, and aligns TTS cues', () => {
+  const sentence = 'ふたりにしか分からない告白を';
+  const matches = grammar.detectGrammarPatterns(sentence);
+  const tokens = [
+    { surface: 'ふたり', baseForm: 'ふたり', romaji: 'futari', furigana: 'ふたり', meaning: 'two people', status: 'new', start: 0, end: 3 },
+    { surface: 'に', baseForm: 'に', romaji: 'ni', furigana: 'に', meaning: '', status: 'new', start: 3, end: 4 },
+    { surface: 'しか', baseForm: 'しか', romaji: 'shika', furigana: 'しか', meaning: 'only', status: 'new', start: 4, end: 6 },
+    { surface: '分からない', baseForm: '分かる', romaji: 'wakaranai', furigana: 'わからない', meaning: 'cannot understand', status: 'new', start: 6, end: 11 },
+    { surface: '告白', baseForm: '告白', romaji: 'kokuhaku', furigana: 'こくはく', meaning: 'confession', status: 'learning', start: 11, end: 13 },
+    { surface: 'を', baseForm: 'を', romaji: 'o', furigana: 'を', meaning: 'object marker', status: 'new', start: 13, end: 14 },
+  ];
+
+  // Without Q&A: stays 5 scenes
+  const plainScript = explainer.buildExplainerScript({
+    sentence,
+    translation: 'A confession that only the two of us can understand',
+    tokens,
+    grammarMatches: matches,
+  });
+  assert.deepEqual(plainScript.scenes.map(s => s.id), ['hook', 'focus', 'grammar', 'vocab', 'recap']);
+  assert.deepEqual(plainScript.qa, []);
+
+  // With >3 Q&A items (including Markdown + horizontal rules): keeps latest 3, strips Markdown, highlights tokens
+  const qaScript = explainer.buildExplainerScript({
+    sentence,
+    translation: 'A confession that only the two of us can understand',
+    tokens,
+    grammarMatches: matches,
+    qaItems: [
+      { question: 'Oldest question ignored', answer: 'Oldest answer ignored.' },
+      { question: 'Why is を at the end?', answer: '**Trailing を (o)** leaves the verb unspoken.\n---\n- Creates a poetic, open ending.' },
+      { question: 'Why is shika paired with a negative verb?', answer: '`しか` always requires a negative verb to mean *only*.' },
+      { question: 'なぜ「が」?', answer: '強調するためです!' },
+    ],
+  });
+
+  assert.deepEqual(qaScript.scenes.map(s => s.id), ['hook', 'focus', 'grammar', 'vocab', 'qa', 'recap']);
+  assert.equal(qaScript.qa.length, 3, 'keeps only the latest 3 Q&A pairs');
+  assert.equal(qaScript.qa[0].question, 'Why is を at the end?');
+  assert.ok(!qaScript.qa[0].answer.includes('**') && !qaScript.qa[0].answer.includes('---'), 'must strip Markdown bold markers and horizontal rules');
+  assert.ok(!qaScript.qa[1].answer.includes('`') && !qaScript.qa[1].answer.includes('*'), 'must strip inline code and italic markers');
+  assert.deepEqual(qaScript.qa[0].highlightTokenIndices, [5], 'should highlight trailing を token');
+  assert.deepEqual(qaScript.qa[1].highlightTokenIndices, [2], 'should highlight しか when question uses romaji shika');
+
+  // Verify Canvas rendering draws Q&A text + multi-question counter without raw Markdown
+  const drawnTexts = [];
+  const fakeCtx = {
+    font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: '',
+    textAlign: '', textBaseline: '', globalAlpha: 1, shadowColor: '', shadowBlur: 0, shadowOffsetY: 0,
+    save() {}, restore() {}, translate() {}, scale() {}, beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, arcTo() {}, arc() {}, fill() {}, stroke() {}, fillRect() {},
+    createRadialGradient() { return { addColorStop() {} }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    measureText(s) { return { width: String(s).length * 11 }; },
+    fillText(s) { drawnTexts.push(String(s)); },
+  };
+  const qaScene = qaScript.scenes.find(s => s.id === 'qa');
+  explainer.renderExplainerFrame(fakeCtx, qaScript, qaScene.start + 1.6);
+  assert.ok(drawnTexts.some(t => t.includes('ASK ABOUT THIS SENTENCE')), 'must render Q&A header');
+  assert.ok(drawnTexts.some(t => t.includes('1 / 3')), 'must render multi-Q&A counter badge');
+  assert.ok(drawnTexts.some(t => t.includes('Why is を at the end?')), 'must render question text');
+  assert.ok(drawnTexts.some(t => t.includes('SENSEI ANSWER')), 'must render Sensei answer eyebrow');
+  assert.ok(drawnTexts.every(t => !t.includes('**') && !t.includes('`')), 'rendered canvas text must not contain raw Markdown');
+
+  // Verify TTS cue specs include Q&A cues (English cleaned of kanji/kana, Japanese-only fallback to ja)
+  const specs = explainer.buildTtsCueSpecs(qaScript);
+  const qa0Q = specs.find(s => s.id === 'qa-0-q');
+  const qa0A = specs.find(s => s.id === 'qa-0-a');
+  const qa2Q = specs.find(s => s.id === 'qa-2-q');
+  const qa2A = specs.find(s => s.id === 'qa-2-a');
+  assert.ok(qa0Q && qa0Q.lang === 'en' && !/[\u3040-\u30ff\u3400-\u9fff]/.test(qa0Q.text));
+  assert.ok(qa0A && qa0A.lang === 'en' && !/[\u3040-\u30ff\u3400-\u9fff]/.test(qa0A.text));
+  assert.ok(qa2Q && qa2Q.lang === 'ja', 'Japanese-only question should fall back to ja TTS');
+  assert.ok(qa2A && qa2A.lang === 'ja', 'Japanese-only answer should fall back to ja TTS');
+
+  // Verify applyNarrationToScript aligns qaTimings and preserves final recap duration
+  const fakeBuffers = new Map();
+  for (const sp of specs) fakeBuffers.set(sp.id, { duration: 1.6 });
+  const narrated = explainer.applyNarrationToScript(qaScript, fakeBuffers);
+  assert.equal(narrated.scenes.length, 6);
+  assert.equal(narrated.qaTimings.length, 3);
+  const narratedRecap = narrated.scenes.find(s => s.id === 'recap');
+  assert.equal(narrated.duration, Number(narratedRecap.end.toFixed(2)), 'total duration must end at recap, not qa');
+  assert.ok(narrated.narration.some(c => c.id === 'qa-0-a'), 'narrated script must schedule Q&A answer audio');
+});
+
+test('Study drawer includes existing Q&A, auto-submits typed draft question, waits during export, and handles Sensei errors', async () => {
+  const senseiRequests = [];
+  const exportedScripts = [];
+
+  const h = await create({}, {
+    fetch: c => {
+      if (c.category === 'translate') {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: async () => [[['A confession only the two of us can understand', 'ふたりにしか分からない告白を']]],
+        });
+      }
+      return new Promise(() => {});
+    },
+    message: req => {
+      if (req.action === 'CALL_9ROUTER_AI') {
+        return new Promise(resolve => { senseiRequests.push({ req, resolve }); });
+      }
+      if (req.action === 'FETCH_TTS_AUDIO') {
+        return Promise.resolve({ success: true, mimeType: 'audio/mpeg', chunks: [Buffer.from('tts').toString('base64')] });
+      }
+      return undefined;
+    },
+  });
+
+  h.window.AudioContext = class {
+    constructor() { this.currentTime = 0; this.state = 'running'; this.destination = {}; }
+    resume() { return Promise.resolve(); }
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 1.0,
+        length: 24000,
+        numberOfChannels: 1,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(24000).fill(0.2),
+      });
+    }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() { return { type: 'sine', frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} }; }
+    createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {} }; }
+    close() {}
+  };
+  h.sandbox.AudioContext = h.window.AudioContext;
+  h.window.LinguaPlayExplainerVideo = {
+    ...explainer,
+    renderExplainerFrame() {},
+    startExplainerAudio() { return { stream: null, stop() {} }; },
+    async exportExplainerVideo(script) {
+      exportedScripts.push(script);
+      return {
+        blob: new Blob(['webm'], { type: 'video/webm' }),
+        mimeType: 'video/webm',
+        extension: 'webm',
+        filename: 'langplay-explainer-qa.webm',
+        width: 720,
+        height: 1280,
+        duration: script.duration,
+      };
+    },
+  };
+  h.sandbox.LinguaPlayExplainerVideo = h.window.LinguaPlayExplainerVideo;
+  h.sandbox.requestAnimationFrame = () => 1;
+  h.sandbox.cancelAnimationFrame = () => {};
+  const audioToggle = h.document.getElementById('lp-explainer-audio-toggle');
+  if (audioToggle) audioToggle.checked = true;
+
+  h.select('告白', 'ふたりにしか分からない告白を');
+  await h.worker.drain();
+  await flush();
+
+  // 1. Type a question in "Ask about this sentence" WITHOUT clicking Ask, then click Explainer video
+  const chatInput = h.document.getElementById('lp-chat-input');
+  chatInput.value = 'Why is を at the end?';
+  await h.click('lp-explainer-video-btn');
+  await flush(4);
+
+  assert.equal(chatInput.value, '', 'opening explainer video must submit and clear draft question');
+  assert.equal(senseiRequests.length, 1, 'must automatically ask Sensei the draft question');
+  const scenesPending = h.document.getElementById('lp-explainer-scenes').children;
+  assert.equal(scenesPending.length, 6, 'modal must include Q&A scene while Sensei is answering');
+  assert.ok(scenesPending[4].textContent.includes('Q&A'));
+
+  // 2. Click Download while Sensei is STILL answering -> export waits for Sensei, then exports answered Q&A + TTS
+  await h.click('lp-explainer-export-btn');
+  await flush(4);
+  assert.equal(exportedScripts.length, 0, 'export must wait for in-flight Sensei answer before recording');
+  assert.ok(h.document.getElementById('lp-explainer-status').textContent.includes('Waiting for Sensei answer'));
+
+  senseiRequests[0].resolve({
+    success: true,
+    content: '**を (o)** at the end leaves the final verb implied for a poetic open ending.',
+  });
+  await flush(12);
+
+  assert.equal(exportedScripts.length, 1, 'export must finish once Sensei answers');
+  assert.equal(exportedScripts[0].qa.length, 1);
+  assert.equal(exportedScripts[0].qa[0].pending, false);
+  assert.ok(exportedScripts[0].qa[0].answer.includes('poetic open ending'));
+  assert.ok(exportedScripts[0].narration.some(c => c.id === 'qa-0-a'), 'exported video must narrate Sensei answer');
+
+  // 3. Reopen explainer video on the same sentence -> existing answered Q&A is preserved without re-querying Sensei
+  await h.click('lp-explainer-close-btn');
+  await flush();
+  await h.click('lp-explainer-video-btn');
+  await flush(6);
+  assert.equal(senseiRequests.length, 1, 'reopening must reuse existing Sensei Q&A');
+  assert.equal(h.document.getElementById('lp-explainer-scenes').children.length, 6);
+
+  // 4. Select a new sentence, type a question, and simulate a Sensei error -> pending Q&A scene is cleanly removed
+  await h.click('lp-explainer-close-btn');
+  h.select('猫', '猫がいる');
+  await h.worker.drain();
+  await flush();
+  chatInput.value = 'Why is が used here?';
+  await h.click('lp-explainer-video-btn');
+  await flush(4);
+  assert.equal(senseiRequests.length, 2);
+  assert.equal(h.document.getElementById('lp-explainer-scenes').children.length, 6);
+
+  senseiRequests[1].resolve({ success: false, error: 'Router unavailable' });
+  await flush(8);
+  assert.equal(h.document.getElementById('lp-explainer-scenes').children.length, 5, 'failed Sensei answer must remove pending Q&A scene');
+});
