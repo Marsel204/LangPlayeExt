@@ -1307,6 +1307,7 @@
   let openExplainerVideo = null;
   let closeExplainerVideo = () => {};
   let syncExplainerTranslation = () => {};
+  let syncExplainerQa = () => {};
   // Word status: an explicit choice wins; saved cards count as learning.
   let wordStatus = {};
   // Choices not yet confirmed by storage: word -> {status, seq}. They overlay
@@ -4924,6 +4925,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       let previewAudio = null;
       let exportController = null;
       let pendingTranslationRefresh = false;
+      let pendingQaRefresh = false;
       let lastTriggerEl = null;
       let narrationVersion = 0;
       let narrationPromise = null;
@@ -5066,9 +5068,14 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
                   renderAt(Math.min(keepTime, currentScript.duration));
                 }
                 if (statusEl) {
-                  statusEl.textContent = res.loadedCount >= res.totalCount
-                    ? 'TTS voiceover & synthesized sound ready — zero source video or audio capture.'
-                    : 'Partial TTS voiceover & synthesized sound ready — zero source video or audio capture.';
+                  const hasPendingQa = Array.isArray(currentScript?.qa) && currentScript.qa.some(item => item.pending);
+                  if (hasPendingQa) {
+                    statusEl.textContent = 'Answering your question with Sensei…';
+                  } else {
+                    statusEl.textContent = res.loadedCount >= res.totalCount
+                      ? 'TTS voiceover & synthesized sound ready — zero source video or audio capture.'
+                      : 'Partial TTS voiceover & synthesized sound ready — zero source video or audio capture.';
+                  }
                 }
               } else {
                 renderAt(Math.min(currentTime, currentScript.duration));
@@ -5306,6 +5313,26 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         }
       }
 
+      function collectCurrentQaItems() {
+        if (!Array.isArray(senseiChatHistory) || !senseiChatHistory.length) return [];
+        const items = [];
+        for (let i = 0; i < senseiChatHistory.length; i++) {
+          const msg = senseiChatHistory[i];
+          if (!msg || msg.role !== 'user') continue;
+          const question = typeof msg.content === 'string' ? msg.content.trim() : '';
+          if (!question) continue;
+          const next = senseiChatHistory[i + 1];
+          if (next && next.role === 'assistant') {
+            const answer = typeof next.content === 'string' ? next.content.trim() : '';
+            if (answer) items.push({ question, answer, pending: false });
+            i++;
+          } else if (activeSenseiChatRequest?.contextVersion === drawerContextVersion) {
+            items.push({ question, answer: '', pending: true });
+          }
+        }
+        return items;
+      }
+
       syncExplainerTranslation = function onTranslationReady(sentence, version, translation) {
         if (!modal || modal.classList.contains('hidden')) return;
         if (!currentSourceInput || version !== currentModalContextVersion || sentence !== currentSourceInput.sentence) return;
@@ -5316,6 +5343,22 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         } else {
           pendingTranslationRefresh = false;
           applyScript(currentReadingStyle, { preservePendingOpen: true });
+        }
+      };
+
+      syncExplainerQa = function onQaUpdated(version, info = {}) {
+        if (!modal || modal.classList.contains('hidden')) return;
+        if (!currentSourceInput || version !== currentModalContextVersion) return;
+        const qaItems = collectCurrentQaItems();
+        currentSourceInput = { ...currentSourceInput, qaItems };
+        if (exportController) {
+          pendingQaRefresh = true;
+          return;
+        }
+        pendingQaRefresh = false;
+        applyScript(currentReadingStyle, { preservePendingOpen: true });
+        if (info.status === 'error' && statusEl && (!audioToggle?.checked || !canDecodeTtsAudio())) {
+          statusEl.textContent = 'Could not answer your question right now — showing sentence explainer.';
         }
       };
 
@@ -5367,6 +5410,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
           grammarMatches,
           selectedWord: drawerActiveWord || '',
           aiData,
+          qaItems: collectCurrentQaItems(),
         };
       }
 
@@ -5374,6 +5418,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         stopPlaybackLoop();
         cancelNarrationLoad();
         pendingTranslationRefresh = false;
+        pendingQaRefresh = false;
         if (exportController) {
           try { exportController.abort(); } catch {}
           exportController = null;
@@ -5393,6 +5438,17 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
       openExplainerVideo = function openExplainer(options = {}) {
         const engine = getExplainerVideoEngine();
         if (!engine) return;
+        const activeSentence = (drawerContextSentence || document.getElementById('lp-sentence-jp')?.textContent || activeLiveSentence || '').trim();
+        if (!activeSentence) return;
+
+        // If the user typed a question into "Ask about this sentence" without clicking Ask yet,
+        // submit it automatically so Sensei answers it right inside the explainer video.
+        const chatInput = document.getElementById('lp-chat-input');
+        const draftQuestion = (chatInput?.value || '').trim();
+        if (draftQuestion && activeSenseiChatRequest?.contextVersion !== drawerContextVersion && typeof askSenseiQuestion === 'function') {
+          if (askSenseiQuestion(draftQuestion)) chatInput.value = '';
+        }
+
         const sourceInput = collectCurrentSentenceInput(options);
         if (!sourceInput.sentence) return;
 
@@ -5402,6 +5458,8 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
 
         stopPlaybackLoop();
         cancelNarrationLoad();
+        pendingTranslationRefresh = false;
+        pendingQaRefresh = false;
         userInteractedWithPlayback = false;
         currentSourceInput = sourceInput;
         currentModalContextVersion = drawerContextVersion;
@@ -5414,7 +5472,12 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         if (furiganaBtn) { furiganaBtn.disabled = false; furiganaBtn.setAttribute('aria-pressed', initialStyle === 'furigana' ? 'true' : 'false'); }
         if (audioToggle) audioToggle.disabled = false;
         if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
-        if (statusEl) statusEl.textContent = 'Built from caption text with TTS voiceover and synthesized sound — zero source video or audio capture.';
+        const hasPendingQa = Array.isArray(sourceInput.qaItems) && sourceInput.qaItems.some(item => item.pending);
+        if (statusEl) {
+          statusEl.textContent = hasPendingQa
+            ? 'Answering your question with Sensei…'
+            : 'Built from caption text with TTS voiceover and synthesized sound — zero source video or audio capture.';
+        }
         if (exportBtn) { exportBtn.disabled = false; exportBtn.textContent = 'Download vertical video'; }
         if (cancelExportBtn) cancelExportBtn.hidden = true;
         renderSceneButtons();
@@ -5485,8 +5548,10 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         const engine = getExplainerVideoEngine();
         if (!engine || !currentScript || exportController) return;
         stopPlaybackLoop();
+        const exportContextVersion = currentModalContextVersion;
+        const exportReadingStyle = currentReadingStyle;
         let exportScript = currentScript;
-        const exportBaseScript = currentBaseScript || currentScript;
+        let exportBaseScript = currentBaseScript || currentScript;
         let exportLoadedCount = 0;
         let exportTotalCount = 0;
         const withAudio = !!audioToggle?.checked;
@@ -5506,6 +5571,35 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
         if (statusEl) statusEl.textContent = withAudio ? 'Preparing TTS voiceover & audio…' : 'Recording 9:16 vertical video in real time…';
 
         try {
+          if (activeSenseiChatRequest?.contextVersion === exportContextVersion && activeSenseiChatRequest.promise) {
+            exportBtn.textContent = 'Answering question…';
+            if (statusEl) statusEl.textContent = 'Waiting for Sensei answer…';
+            await new Promise((resolve, reject) => {
+              const onAbort = () => reject(new Error('Export cancelled.'));
+              if (controller.signal.aborted) return onAbort();
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+              Promise.resolve(activeSenseiChatRequest.promise).then(
+                () => { controller.signal.removeEventListener('abort', onAbort); resolve(); },
+                () => { controller.signal.removeEventListener('abort', onAbort); resolve(); }
+              );
+            });
+            if (controller.signal.aborted || exportController !== controller) throw new Error('Export cancelled.');
+            if (currentSourceInput && currentModalContextVersion === exportContextVersion) {
+              currentSourceInput = { ...currentSourceInput, qaItems: collectCurrentQaItems() };
+              pendingQaRefresh = false;
+              pendingTranslationRefresh = false;
+              cancelNarrationLoad();
+              exportBaseScript = engine.buildExplainerScript({ ...currentSourceInput, readingStyle: exportReadingStyle });
+              exportScript = exportBaseScript;
+              currentBaseScript = exportBaseScript;
+              currentScript = exportBaseScript;
+              if (metaEl) metaEl.textContent = `9:16 Vertical · ${currentScript.width}×${currentScript.height} · ${currentScript.duration.toFixed(1)}s`;
+              renderSceneButtons();
+              renderAt(0);
+            }
+            exportBtn.textContent = 'Preparing audio…';
+            if (statusEl) statusEl.textContent = withAudio ? 'Preparing TTS voiceover & audio…' : 'Recording 9:16 vertical video in real time…';
+          }
           if (withAudio) {
             const prep = await prepareExportNarration(exportScript, exportBaseScript, controller.signal, exportAudioCtx);
             if (controller.signal.aborted || exportController !== controller) throw new Error('Export cancelled.');
@@ -5513,7 +5607,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
             exportTotalCount = prep.totalCount || 0;
             if (exportLoadedCount > 0 && prep.script) {
               exportScript = prep.script;
-              if (exportScript.sentence === currentScript?.sentence && exportScript.readingStyle === currentScript?.readingStyle) {
+              if (exportBaseScript === currentBaseScript && exportScript.sentence === currentScript?.sentence && exportScript.readingStyle === currentScript?.readingStyle) {
                 currentScript = exportScript;
                 narrationLoadedForVersion = narrationVersion;
                 narrationLoadedCount = exportLoadedCount;
@@ -5576,8 +5670,9 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
           if (furiganaBtn) furiganaBtn.disabled = false;
           if (audioToggle) audioToggle.disabled = false;
           if (cancelExportBtn) cancelExportBtn.hidden = true;
-          if (pendingTranslationRefresh && !modal.classList.contains('hidden')) {
+          if ((pendingTranslationRefresh || pendingQaRefresh) && !modal.classList.contains('hidden')) {
             pendingTranslationRefresh = false;
+            pendingQaRefresh = false;
             applyScript(currentReadingStyle);
           }
           if (!modal.classList.contains('hidden') && focusWasCancel) {
@@ -5884,7 +5979,7 @@ Respond with ONLY valid JSON:
 
       const contextVersion = drawerContextVersion;
       const history = senseiChatHistory;
-      const request = { contextVersion };
+      const request = { contextVersion, promise: null };
       activeSenseiChatRequest = request;
       updateSenseiChatControls();
       appendChatMessage('user', questionText);
@@ -5893,7 +5988,8 @@ Respond with ONLY valid JSON:
 
       const loadingEl = appendChatMessage('sensei', '⚡ Sensei is thinking…');
 
-      (async () => {
+      request.promise = (async () => {
+        let outcome = null;
         try {
           if (contextVersion !== drawerContextVersion) return;
           const messages = [
@@ -5914,6 +6010,7 @@ Respond with ONLY valid JSON:
           const scroll = captureChatScroll();
           if (loadingEl) loadingEl.remove();
           appendChatMessage('sensei', reply, scroll);
+          outcome = { status: 'answered' };
         } catch (err) {
           if (contextVersion !== drawerContextVersion) return;
           const index = history.indexOf(userMessage);
@@ -5921,11 +6018,15 @@ Respond with ONLY valid JSON:
           const scroll = captureChatScroll();
           if (loadingEl) loadingEl.remove();
           appendChatMessage('sensei', `⚠️ Sensei error: ${err.message}`, scroll);
+          outcome = { status: 'error', errorMessage: err?.message || 'Unknown error' };
         } finally {
           // An old response must not unlock a new word's pending request.
           if (activeSenseiChatRequest === request) {
             activeSenseiChatRequest = null;
             updateSenseiChatControls();
+          }
+          if (outcome && contextVersion === drawerContextVersion) {
+            syncExplainerQa(contextVersion, outcome);
           }
         }
       })();
