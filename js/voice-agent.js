@@ -25,6 +25,7 @@
       sentenceEn: clampText(src.sentenceEn, 240),
       previousLine: clampText(src.previousLine, 200),
       nextLine: clampText(src.nextLine, 200),
+      selectedPhrase: clampText(src.selectedPhrase, 320),
       activeWord: clampText(src.activeWord, 64),
       furigana: clampText(src.furigana, 64),
       romaji: clampText(src.romaji, 96),

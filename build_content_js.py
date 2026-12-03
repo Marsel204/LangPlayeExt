@@ -640,6 +640,7 @@ content_code = r"""/**
   let drawerContextVersion = 0;
   let refreshDrawerParsing = () => {};
   let drawerContextSentence = '';
+  let drawerContextPhrase = '';
   let drawerContextNeighbors = {previous: '', next: ''};
   let drawerActiveWord = '';
   let drawerActiveWordStart = null;
@@ -696,6 +697,8 @@ content_code = r"""/**
   let subtitleSourceKind = '';
   let watchMode = 'auto';
   let selectedTokenElement = null;
+  let captionSelection = null;
+  let choosingPhraseEnd = false;
 
   function sendOwnedMessage(action, values = {}, {timeout = 8000, timeoutError = 'Could not confirm the extension storage result; please retry', acknowledgementError = 'No storage acknowledgement'} = {}) {
     return new Promise(resolve => {
@@ -2485,6 +2488,29 @@ Respond in JSON only:
     else updateWordStatusControls();
   }
 
+  function updateCaptionSelection(container = document.getElementById('linguaplay-yt-tokens')) {
+    const range = captionSelection;
+    if (range && (!isAppEnabled || range.sentence !== renderedSentence || range.cueIndex !== currentSubIndex)) {
+      captionSelection = null;
+      choosingPhraseEnd = false;
+    }
+    const selected = captionSelection;
+    container?.querySelectorAll('.linguaplay-yt-token').forEach(button => {
+      const start = Number(button.dataset.start);
+      const end = Number(button.dataset.end);
+      const pressed = Boolean(selected && (selected.isPhrase || choosingPhraseEnd)
+        && start < selected.end && end > selected.start);
+      button.setAttribute('aria-pressed', String(pressed));
+      if (selected && start === selected.lastStart) selectedTokenElement = button;
+    });
+    const select = document.getElementById('lp-select-phrase');
+    if (select) {
+      select.hidden = !selected;
+      select.textContent = choosingPhraseEnd ? 'Choose the other end' : 'Select phrase';
+      select.setAttribute('aria-pressed', String(choosingPhraseEnd));
+    }
+  }
+
   function renderSentenceTokens(sentenceText) {
     const renderVersion = ++subtitleRenderVersion;
     const videoId = currentVideoId;
@@ -2496,6 +2522,7 @@ Respond in JSON only:
 
     if (!isAppEnabled || !sentenceText || !sentenceText.trim() || !hasJapaneseCharacters(sentenceText)) {
       container.innerHTML = '';
+      updateCaptionSelection(container);
       overlay?.classList.remove('active');
       player?.classList.remove('linguaplay-has-japanese');
       updateCaptionTranslation('');
@@ -2535,24 +2562,44 @@ Respond in JSON only:
       button.dataset.word = tk.surface;
       button.dataset.romaji = tk.romaji;
       button.dataset.baseform = tk.baseForm;
+      button.dataset.start = String(token.start);
+      button.dataset.end = String(token.end);
       const reading = readingMode === 'romaji' ? tk.romaji || tk.furigana : tk.furigana || tk.reading;
       button.setAttribute('aria-label', tk.surface + (reading ? ' (' + reading + ')' : '') + ' — study word');
+      button.setAttribute('aria-keyshortcuts', 'Shift+Enter');
+      button.title = 'Study word · Shift-click to extend a selection';
       const readingSpan = document.createElement('span');
       readingSpan.className = 'linguaplay-token-reading' + (readingMode === 'hidden' ? ' hidden-reading' : '');
       readingSpan.textContent = reading || '\u00a0';
       const surfaceSpan = document.createElement('span');
       surfaceSpan.className = 'linguaplay-jp-text'; surfaceSpan.textContent = tk.surface;
       button.appendChild(readingSpan); button.appendChild(surfaceSpan);
-      button.addEventListener('click', event => {
+      const choose = event => {
         event.stopPropagation();
         if (videoId !== currentVideoId || sentenceText !== renderedSentence) return;
+        const anchor = (event.shiftKey || choosingPhraseEnd) && captionSelection
+          ? captionSelection.anchor : token;
+        const start = Math.min(anchor.start, token.start);
+        const end = Math.max(anchor.end, token.end);
+        const isPhrase = anchor.start !== token.start;
+        captionSelection = { sentence: sentenceText, cueIndex: currentSubIndex, anchor, start, end, isPhrase, lastStart: token.start };
+        choosingPhraseEnd = false;
         selectedTokenElement = button;
-        handleTokenClick(token, sentenceText);
+        updateCaptionSelection(container);
+        handleTokenClick(isPhrase ? {surface: sentenceText.slice(start, end), start, end} : token, sentenceText, isPhrase);
+      };
+      button.addEventListener('click', choose);
+      button.addEventListener('keydown', event => {
+        if (event.shiftKey && event.key === 'Enter') {
+          event.preventDefault();
+          choose(event);
+        }
       });
       ['keydown', 'keyup', 'pointerdown', 'mousedown'].forEach(name => button.addEventListener(name, event => event.stopPropagation()));
       container.appendChild(button);
     });
     if (offset < sentenceText.length) { const tail = document.createElement('span'); tail.textContent = sentenceText.slice(offset); container.appendChild(tail); }
+    updateCaptionSelection(container);
     updateCaptionTranslation(sentenceText);
     syncVoiceAgentContext();
   }
@@ -2658,7 +2705,10 @@ Respond in JSON only:
       offset = Number.isInteger(token.end) ? token.end : start + token.surface.length;
       if (!hasJapaneseCharacters(token.surface)) { const literal = document.createElement('span'); literal.textContent = token.surface; container.appendChild(literal); continue; }
       const word = document.createElement('span');
-      word.className = 'lp-sentence-word' + (token.surface === targetWord ? ' is-target' : '');
+      const selected = drawerContextPhrase && drawerActiveWordStart !== null
+        ? start < drawerActiveWordStart + drawerContextPhrase.length && offset > drawerActiveWordStart
+        : token.surface === targetWord;
+      word.className = 'lp-sentence-word' + (selected ? ' is-target' : '');
       word.dataset.start = String(start);
       word.dataset.end = String(offset);
       const ruby = document.createElement('ruby');
@@ -2954,7 +3004,7 @@ Respond in JSON only:
     document.getElementById('lp-chat-messages')?.setAttribute('aria-busy', String(busy));
   }
 
-  function handleTokenClick(token, sentenceContext) {
+  function handleTokenClick(token, sentenceContext, isPhrase = false) {
     const drawer = playerUI?.drawer || document.getElementById('linguaplay-yt-drawer');
     if (!drawer) return;
     if (typeof activeVideoEl?.pause === 'function') activeVideoEl.pause();
@@ -2984,7 +3034,7 @@ Respond in JSON only:
     const chatEnEl = document.getElementById('lp-chat-sentence-en');
     const chatBadgeEl = document.getElementById('lp-sensei-provider-badge');
 
-    const readingData = token.furigana && token.romaji
+    const readingData = isPhrase ? {furigana: '', romaji: ''} : token.furigana && token.romaji
       ? { furigana: token.furigana, romaji: token.romaji } : getWordReading(token.surface);
     drawerActiveReading = {...readingData};
     const displayReading = readingData.romaji && readingData.furigana !== readingData.romaji
@@ -3001,15 +3051,19 @@ Respond in JSON only:
       posEl.style.display = 'none';
     }
     drawerContextVersion++;
-    drawerActiveWord = token.surface || '';
-    drawerStatusWord = (token.baseForm || token.surface || '').trim();
+    drawerContextPhrase = isPhrase ? token.surface : '';
+    drawerActiveWord = isPhrase ? '' : token.surface || '';
+    drawerStatusWord = isPhrase ? '' : (token.baseForm || token.surface || '').trim();
+    drawer.dataset.phrase = String(isPhrase);
+    const questionLabel = document.getElementById('lp-chat-question-label');
+    if (questionLabel) questionLabel.textContent = isPhrase ? 'Ask about this phrase' : 'Ask about this sentence';
     drawerStatusChoice = null;
     updateWordStatusControls();
     drawerContextSentence = (sentenceContext || token.surface || '').trim();
     // Save only deliberate study interactions, rather than general browsing.
     try {
       chrome.runtime.sendMessage({action: 'RECORD_STUDY_HISTORY', title: document.title || '',
-        word: drawerStatusWord, sentence: drawerContextSentence,
+        word: drawerStatusWord || drawerContextPhrase, sentence: drawerContextSentence,
         position: Number.isFinite(activeVideoEl?.currentTime) ? activeVideoEl.currentTime : 0}, () => { void chrome.runtime.lastError; });
     } catch { /* History failure must not interrupt studying. */ }
 
@@ -3069,7 +3123,8 @@ Respond in JSON only:
       });
     }
 
-    if (japaneseParser) {
+    refreshDrawerParsing = () => {};
+    if (japaneseParser && !isPhrase) {
       const contextSentence = drawerContextSentence;
       refreshDrawerParsing = () => japaneseParser.request(contextSentence).then(parsed => {
         if (!parsed || contextVersion !== drawerContextVersion || contextSentence !== drawerContextSentence) return;
@@ -3127,8 +3182,6 @@ Respond in JSON only:
         renderGrammarPatterns('', contextVersion);
       }
     }
-    syncVoiceAgentContext();
-
     aiResults.innerHTML = '';
     aiResults.style.display = 'none';
     aiLoading.style.display = 'none';
@@ -3149,13 +3202,16 @@ Respond in JSON only:
       switchDrawerTab('breakdown');
     }
 
-    updateDefinition(token);
+    if (isPhrase) defEl.textContent = '';
+    else updateDefinition(token);
 
     drawer.classList.remove('hidden');
     const source = document.getElementById('lp-study-source');
     if (source) source.textContent = subtitleSourceName || (isYouTubePage() ? 'YouTube captions' : 'Video subtitles');
     ensureDrawerPlacement();
-    document.getElementById('lp-study-heading')?.focus({preventScroll: true});
+    syncVoiceAgentContext();
+    if (isPhrase) switchDrawerTab('chat');
+    else document.getElementById('lp-study-heading')?.focus({preventScroll: true});
   }
 
   // Explain the sentence first; keep individual vocabulary available on demand.
@@ -3619,6 +3675,7 @@ Respond in JSON only:
         </section>
         <p id="lp-study-source" class="lp-muted"></p>
         <div class="lp-study-actions">
+          <button type="button" id="lp-select-phrase" class="linguaplay-btn linguaplay-btn-secondary" aria-pressed="false" hidden>Select phrase</button>
           <button type="button" id="lp-quick-anki-btn" class="linguaplay-btn linguaplay-btn-secondary">Save card</button>
           <button type="button" id="lp-ai-btn" class="linguaplay-btn linguaplay-btn-secondary">Explain this sentence</button>
           <button type="button" id="lp-explainer-video-btn" class="linguaplay-btn linguaplay-btn-secondary">Explainer video</button>
@@ -3639,7 +3696,7 @@ Respond in JSON only:
           <button type="button" class="lp-chat-chip" data-prompt="Explain the nuance and politeness level.">Nuance</button>
         </div>
         <div id="lp-chat-messages" aria-live="polite"></div>
-        <label for="lp-chat-input">Ask about this sentence</label>
+        <label id="lp-chat-question-label" for="lp-chat-input">Ask about this sentence</label>
         <div class="lp-question-row">
           <input type="text" id="lp-chat-input" maxlength="2000" placeholder="Why is this form used?">
           <button type="button" id="lp-chat-send-btn">Ask</button>
@@ -3738,21 +3795,32 @@ Respond in JSON only:
       const liveSentence = (renderedSentence || activeLiveSentence || '').trim();
       const drawerOpen = Boolean(playerUI?.drawer && !playerUI.drawer.classList.contains('hidden'));
       const drawerSentence = (drawerContextSentence || '').trim();
-      const useDrawer = Boolean(drawerOpen && drawerSentence && (!liveSentence || drawerSentence === liveSentence || activeVideoEl?.paused));
+      const useDrawer = Boolean(drawerOpen && drawerSentence && (drawerContextPhrase || !liveSentence || drawerSentence === liveSentence || activeVideoEl?.paused));
       return { useDrawer, sentence: useDrawer ? drawerSentence : liveSentence };
     }
 
     function buildLiveVoiceSnapshot() {
-      const { useDrawer, sentence } = getActiveVoiceCue();
+      const { useDrawer, sentence: displayedSentence } = getActiveVoiceCue();
+      let sentence = displayedSentence;
       let prevLine = '';
       let nextLine = '';
       if (useDrawer) {
         prevLine = drawerContextNeighbors?.previous || '';
         nextLine = drawerContextNeighbors?.next || '';
-      } else if (sentence) {
-        const idx = currentSubIndex >= 0 && subtitleTimeline[currentSubIndex]?.text?.trim() === sentence
-          ? currentSubIndex
-          : subtitleTimeline.findIndex(cue => cue.text?.trim() === sentence);
+      } else {
+        let idx = -1;
+        if (sentence) {
+          idx = currentSubIndex >= 0 && subtitleTimeline[currentSubIndex]?.text?.trim() === sentence
+            ? currentSubIndex
+            : subtitleTimeline.findIndex(cue => cue.text?.trim() === sentence);
+        } else if (activeVideoEl && subtitleTimeline[lastLineIndex]) {
+          const lastCue = subtitleTimeline[lastLineIndex];
+          const secondsSinceCue = activeVideoEl.currentTime - timingOffset - lastCue.end;
+          if (secondsSinceCue >= 0 && secondsSinceCue <= 5) {
+            idx = lastLineIndex;
+            sentence = lastCue.text.trim();
+          }
+        }
         if (idx >= 0) {
           prevLine = subtitleTimeline[idx - 1]?.text || '';
           nextLine = subtitleTimeline[idx + 1]?.text || '';
@@ -3762,7 +3830,7 @@ Respond in JSON only:
       const sentEnText = useDrawer ? (sentEnEl?.textContent?.trim() || '') : '';
       const cleanSentEn = cachedTranslation(sentence)
         || (sentEnText && !sentEnText.includes('Translating') && !sentEnText.includes('unavailable') ? sentEnText : '');
-      const word = useDrawer ? (drawerActiveWord || document.getElementById('lp-active-word')?.textContent || '').trim() : '';
+      const word = useDrawer ? drawerActiveWord : '';
       const defEl = document.getElementById('lp-active-def');
       const defText = useDrawer ? (defEl?.textContent?.trim() || '') : '';
       const cleanDef = defText && !defText.includes('Looking up') && !defText.includes('No definition') ? defText : '';
@@ -3784,6 +3852,7 @@ Respond in JSON only:
         sentenceEn: cleanSentEn,
         previousLine: prevLine,
         nextLine,
+        selectedPhrase: useDrawer ? drawerContextPhrase : '',
         activeWord: word,
         furigana: useDrawer ? (drawerActiveReading?.furigana || '') : '',
         romaji: useDrawer ? (drawerActiveReading?.romaji || '') : '',
@@ -3936,9 +4005,12 @@ Respond in JSON only:
           if (st === 'listening' && lastVoiceContextJson === '') {
             syncVoiceAgentContext(true);
           }
-          if (st === 'hearing' && voiceAgentAutoPause && activeVideoEl && !activeVideoEl.paused) {
-            activeVideoEl.pause();
-            voiceAgentPausedVideo = true;
+          if (st === 'hearing') {
+            if (voiceAgentAutoPause && activeVideoEl && !activeVideoEl.paused) {
+              activeVideoEl.pause();
+              voiceAgentPausedVideo = true;
+            }
+            syncVoiceAgentContext();
           }
           if (st === 'error') {
             showHud(`⚠️ Live Agent: ${detail || 'Unavailable'}`);
@@ -4436,12 +4508,21 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
     }
 
     function closeStudy() {
+      captionSelection = null;
+      choosingPhraseEnd = false;
+      updateCaptionSelection();
       drawer.classList.add('hidden'); ensureDrawerPlacement();
       syncVoiceAgentContext();
       if (selectedTokenElement?.isConnected) selectedTokenElement.focus({preventScroll: true});
       else playerUI.visibilityToggle?.focus({preventScroll: true});
     }
     document.getElementById('lp-dismiss-btn').addEventListener('click', closeStudy);
+    document.getElementById('lp-select-phrase').addEventListener('click', () => {
+      if (!captionSelection) return;
+      choosingPhraseEnd = !choosingPhraseEnd;
+      updateCaptionSelection();
+      if (choosingPhraseEnd) selectedTokenElement?.focus({preventScroll: true});
+    });
     document.getElementById('lp-resume-btn').addEventListener('click', () => {
       if (!activeVideoEl || getVideoIdentity() !== currentVideoId) return;
       closeStudy();
@@ -5591,9 +5672,12 @@ Respond with ONLY valid JSON:
 
     function sendSenseiQuestion(questionText) {
       if (!questionText || !questionText.trim() || activeSenseiChatRequest?.contextVersion === drawerContextVersion) return false;
-      const word = document.getElementById('lp-active-word')?.textContent || '';
+      const word = drawerActiveWord || document.getElementById('lp-active-word')?.textContent || '';
       const {furigana, romaji} = drawerActiveReading;
       const sentence = drawerContextSentence || document.getElementById('lp-chat-context-sentence')?.textContent || document.getElementById('lp-sentence-jp')?.textContent || activeLiveSentence || '';
+      const focus = drawerContextPhrase
+        ? `Selected Phrase: "${drawerContextPhrase}"\nUse the selected phrase as the referent for short questions unless the user asks about another part or the whole sentence. Quote it as written.`
+        : `Target Word: "${word}"\nKana Reading: ${furigana}\nHepburn Romaji: ${romaji}`;
 
       const contextVersion = drawerContextVersion;
       const history = senseiChatHistory;
@@ -5613,7 +5697,7 @@ Respond with ONLY valid JSON:
           const messages = [
             {
               role: 'system',
-              content: `${SENSEI_SYSTEM_PROMPT}\n\nContext Sentence: "${sentence}"\nTarget Word: "${word}"\nKana Reading: ${furigana}\nHepburn Romaji: ${romaji}`
+              content: `${SENSEI_SYSTEM_PROMPT}\n\nContext Sentence: "${sentence}"\n${focus}`
             },
             ...history
           ];
@@ -5877,6 +5961,7 @@ Respond with ONLY valid JSON:
       if (!sourceIsCurrent(token) || token.rank < acquisition.rank) return false;
       acquisition.rank = token.rank;
     }
+    if (subtitleTimeline !== cues) lastLineIndex = -1;
     subtitleTimeline = cues;
     subtitleSourceKind = source === 'reset' ? '' : ['cached', 'lyrics-auto', 'lyrics-manual'].includes(source) ? 'lyrics' : source;
     if (source !== 'reset' && source !== 'manual' && source !== 'jimaku') subtitleSourceName = source === 'captions' ? 'YouTube captions' : source === 'cached' ? 'Saved lyrics' : 'Synced lyrics';
@@ -5974,6 +6059,7 @@ Respond with ONLY valid JSON:
     lastInnertubeCheckedVideoId = '';
     acquisition = null;
     subtitlePanelState = null; subtitleSourceName = ''; subtitleSourceKind = ''; watchMode = 'auto'; selectedTokenElement = null;
+    captionSelection = null; choosingPhraseEnd = false;
     captionTranslationFailures.clear(); clearCaptionRetry();
     clearLineBoundary(); loopCurrentLine = false; autoPausedIndex = -1; lastLineIndex = -1; updateLineDrillControls();
     if (cardRecording) cardRecording.aborted = true;
@@ -5988,7 +6074,7 @@ Respond with ONLY valid JSON:
     subtitleRenderVersion++; drawerContextVersion++;
     installSubtitleTimeline([], {source: 'reset'});
     timelineIndex = null; renderedSentence = ''; activeLiveSentence = '';
-    drawerContextSentence = ''; drawerActiveWord = ''; drawerActiveWordStart = null; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
+    drawerContextSentence = ''; drawerContextPhrase = ''; drawerActiveWord = ''; drawerActiveWordStart = null; drawerStatusWord = ''; drawerStatusChoice = null; drawerActiveReading = {furigana: '', romaji: ''};
     updateWordStatusControls();
     drawerContextNeighbors = {previous: '', next: ''}; drawerContextCue = null;
     lastAiData = null; activeAnalysis = null;

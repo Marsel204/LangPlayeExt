@@ -41,10 +41,14 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 SYSTEM_PROMPT = (
     "You are LinguaPlay Sensei, a fast real-time Japanese voice tutor inside a video player. "
-    "Respond in 1 to 2 short spoken English sentences with no markdown, bullet points, asterisks, or emojis. "
+    "Speak in short English sentences with no markdown, bullet points, asterisks, or emojis. "
     "Start with a short first clause under 8 words so speech begins immediately. "
     "Trust the grounded subtitle, kana reading, romaji, dictionary gloss, and grammar metadata provided in the context. "
-    "Only call a tool when the user explicitly asks to control the video or save/mark a word. "
+    "For a whole-sentence explanation, translate the Line first, then explain its key words and grammar. "
+    "If a Selected phrase is provided, treat it as the subject of brief questions unless the user asks about another part or the whole line. "
+    "Quote Japanese in its original script. Give kana or romaji only when asked and only if you are confident in the reading. "
+    "Use Prev and Next only as context unless the user asks about them. "
+    "If the user refers to a subtitle you do not have, ask them to select it. "
     "For meaning, grammar, nuance, or reading questions, answer directly without tools."
 )
 
@@ -284,6 +288,7 @@ def normalize_context(raw: dict[str, Any] | None) -> dict[str, Any]:
         "sentenceEn": clamp_str(raw.get("sentenceEn"), 240),
         "previousLine": clamp_str(raw.get("previousLine"), 200),
         "nextLine": clamp_str(raw.get("nextLine"), 200),
+        "selectedPhrase": clamp_str(raw.get("selectedPhrase"), 320),
         "activeWord": clamp_str(raw.get("activeWord"), 64),
         "furigana": clamp_str(raw.get("furigana"), 64),
         "romaji": clamp_str(raw.get("romaji"), 96),
@@ -302,6 +307,8 @@ def build_grounded_context(ctx: dict[str, Any]) -> str:
         parts.append(line)
     if ctx.get("sentenceEn"):
         parts.append(f'Translation: "{ctx["sentenceEn"]}"')
+    if ctx.get("selectedPhrase"):
+        parts.append(f'Selected phrase: "{ctx["selectedPhrase"]}"')
     if ctx.get("previousLine"):
         parts.append(f'Prev: "{ctx["previousLine"]}"')
     if ctx.get("nextLine"):
@@ -341,12 +348,15 @@ def _parse_seconds(token: str) -> int | None:
     return None
 
 
+def normalize_voice_command(user_text: str) -> str:
+    norm = re.sub(r"[?!.,。？！]+$", "", user_text.strip()).lower()
+    norm = re.sub(r"^(?:(?:please|hey sensei|sensei|okay|ok|can you|could you|would you|will you)[,\s]+)+", "", norm)
+    return re.sub(r"[,\s]+(?:please|for me)$", "", norm).strip()
+
+
 def match_fast_command(user_text: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
     """0 ms deterministic fast-path for unambiguous playback and active-word commands."""
-    raw = user_text.strip()
-    norm = re.sub(r"[?!.,。？！]+$", "", raw).strip().lower()
-    norm = re.sub(r"^(?:please|hey sensei|sensei|okay|ok)\s+", "", norm)
-    norm = re.sub(r"\s+(?:please|for me)$", "", norm).strip()
+    norm = normalize_voice_command(user_text)
     if not norm:
         return None
 
@@ -360,12 +370,13 @@ def match_fast_command(user_text: str, ctx: dict[str, Any]) -> dict[str, Any] | 
         "replay", "repeat", "replay line", "repeat line", "replay that",
         "repeat that", "replay that line", "repeat that line",
         "replay the line", "repeat the line", "replay current line",
-        "say that again",
+        "replay the subtitle", "repeat the subtitle",
     }:
         return {"name": "replay_current_line", "arguments": {}, "spoken": "Replaying."}
 
     m_seek = re.fullmatch(
-        r"(?:(?:jump|go|skip|seek)\s+)?(back|backward|rewind|forward|ahead)\s+([a-z0-9]+(?:\s+five)?)(?:\s*(?:s|sec|secs|second|seconds))?",
+        r"(?:(?:jump|go|skip|seek)\s+)?(back|backward|rewind|forward|ahead)"
+        r"(?:\s+(?:the\s+)?video)?(?:\s+by)?\s+([a-z0-9]+(?:\s+five)?)(?:\s*(?:s|sec|secs|second|seconds))?",
         norm,
     )
     if m_seek:
@@ -405,6 +416,16 @@ def match_fast_command(user_text: str, ctx: dict[str, Any]) -> dict[str, Any] | 
         if word:
             return {"name": "save_anki_card", "arguments": {"word": word}, "spoken": f"Saved {word}."}
 
+    return None
+
+
+def requested_vocabulary_tool(user_text: str) -> str | None:
+    """Only vocabulary requests can delegate tool arguments to the model."""
+    command = normalize_voice_command(user_text)
+    if re.fullmatch(r"(?:mark|set)\s+(?:.+\s+)?as\s+(?:known|learning)", command):
+        return "mark_word_status"
+    if re.fullmatch(r"(?:save|add)\s+(?:.+\s+)?to\s+anki", command):
+        return "save_anki_card"
     return None
 
 
@@ -632,6 +653,8 @@ class TutorSession:
         t0 = time.perf_counter()
         first_clause_ts: float | None = None
         ctx, history, hist_gen = self._snapshot()
+        if cancel_event and cancel_event.is_set():
+            return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
 
         fast = match_fast_command(user_text, ctx)
         if fast is not None:
@@ -654,6 +677,19 @@ class TutorSession:
                 ttfa_ms=round(((first_clause_ts or time.perf_counter()) - t0) * 1000.0, 1),
             )
 
+        asks_about_subtitle = re.search(
+            r"\b(?:the|this|that|current|whole|entire|last|previous)\s+"
+            r"(?:(?:whole|entire|current|last|previous)\s+)?(?:sentence|line|subtitle)\b",
+            user_text, flags=re.IGNORECASE,
+        )
+        if asks_about_subtitle and not ctx.get("sentence") and not _JAPANESE_SPEECH_RE.search(user_text):
+            reply = "I don't have a subtitle to explain yet. Select a line and ask again."
+            if on_clause:
+                on_clause(reply)
+            return TurnOutcome(user=user_text, assistant=reply, tool_calls=[], ttfa_ms=0.0)
+
+        requested_tool = requested_vocabulary_tool(user_text)
+        tools = [tool for tool in LINGUAPLAY_TOOLS if tool["function"]["name"] == requested_tool]
         grounded = build_grounded_context(ctx)
         user_content = f"[{grounded}]\n{user_text}" if grounded else user_text
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -664,7 +700,7 @@ class TutorSession:
         parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
 
-        for chunk in self.llm.stream_chat(messages, tools=LINGUAPLAY_TOOLS, cancel_event=cancel_event):
+        for chunk in self.llm.stream_chat(messages, tools=tools, max_tokens=220, cancel_event=cancel_event):
             if cancel_event and cancel_event.is_set():
                 break
             choices = chunk.get("choices") or []
@@ -672,7 +708,7 @@ class TutorSession:
                 continue
             delta = choices[0].get("delta") or {}
             tcs = delta.get("tool_calls")
-            if tcs:
+            if tcs and requested_tool:
                 for tc in tcs:
                     idx = tc.get("index", 0)
                     entry = tc_acc.setdefault(idx, {"name": "", "arguments": ""})
@@ -681,7 +717,6 @@ class TutorSession:
                         entry["name"] += str(fn["name"])
                     if fn.get("arguments"):
                         entry["arguments"] += str(fn["arguments"])
-                continue
 
             token = delta.get("content")
             if not token:
@@ -699,12 +734,14 @@ class TutorSession:
             return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
 
         executed_tools: list[dict[str, Any]] = []
+        spoken_parts: list[str] = []
         if tc_acc:
-            spoken_parts: list[str] = []
             for k in sorted(tc_acc):
                 if cancel_event and cancel_event.is_set():
                     break
                 raw_tc = tc_acc[k]
+                if raw_tc["name"] != requested_tool:
+                    continue
                 validated = validate_tool_call(raw_tc["name"], raw_tc["arguments"])
                 if not validated:
                     continue
@@ -726,19 +763,16 @@ class TutorSession:
                     spoken_parts.append(default_spoken_for_tool(tname, targs))
             if cancel_event and cancel_event.is_set():
                 return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
-            assistant_text = clean_for_speech(" ".join(spoken_parts)) or "Done."
+
+        assistant_text = clean_for_speech(" ".join(spoken_parts) if spoken_parts else "".join(parts))
+        tail = assistant_text if spoken_parts else clean_for_speech(buf)
+        if not assistant_text:
+            assistant_text = tail = "I couldn't get a response. Please try again."
+        if tail:
             if first_clause_ts is None:
                 first_clause_ts = time.perf_counter()
             if on_clause:
-                on_clause(assistant_text)
-        else:
-            tail = clean_for_speech(buf)
-            if tail:
-                if first_clause_ts is None:
-                    first_clause_ts = time.perf_counter()
-                if on_clause:
-                    on_clause(tail)
-            assistant_text = clean_for_speech("".join(parts))
+                on_clause(tail)
 
         if assistant_text and not (cancel_event and cancel_event.is_set()):
             self._append_turn(user_text, assistant_text, hist_gen)

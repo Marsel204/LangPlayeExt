@@ -149,12 +149,50 @@ class VoiceAgentUnitTests(unittest.TestCase):
         self.assertEqual(svc.match_fast_command('resume', ctx)['name'], 'play_video')
         self.assertEqual(svc.match_fast_command('Replay that line!', ctx)['name'], 'replay_current_line')
         self.assertEqual(svc.match_fast_command('Jump back five seconds', ctx)['arguments'], {'seconds': -5})
+        self.assertEqual(svc.match_fast_command('Could you please rewind by five seconds?', ctx)['arguments'], {'seconds': -5})
         self.assertEqual(svc.match_fast_command('Forward 10 seconds', ctx)['arguments'], {'seconds': 10})
         self.assertEqual(svc.match_fast_command('Slow down to 75 percent', ctx)['arguments'], {'rate': 0.75})
         self.assertEqual(svc.match_fast_command('normal speed', ctx)['arguments'], {'rate': 1.0})
         self.assertEqual(svc.match_fast_command('add to anki', ctx)['arguments'], {'word': '懐かしい'})
         self.assertIsNone(svc.match_fast_command('Why did they say 食べてしまった?', ctx))
         self.assertIsNone(svc.match_fast_command('add to anki', {}))
+
+    def test_sentence_explanation_ignores_a_model_seek(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter([
+            {'choices': [{'delta': {'tool_calls': [{
+                'index': 0, 'function': {'name': 'seek_relative', 'arguments': '{"seconds": -5}'},
+            }]}}]},
+            {'choices': [{'delta': {'content': 'It means they ate it all.'}}]},
+        ])
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '全部食べてしまった。'})
+        on_tool_call = Mock(return_value={'ok': True})
+        spoken = Mock()
+        outcome = session.run_turn('Explain the whole sentence from five seconds ago.',
+                                   on_clause=spoken, on_tool_call=on_tool_call)
+        on_tool_call.assert_not_called()
+        self.assertFalse(llm.stream_chat.call_args.kwargs.get('tools'))
+        self.assertEqual(outcome.tool_calls, [])
+        self.assertEqual(outcome.assistant, 'It means they ate it all.')
+        spoken.assert_called_once_with(outcome.assistant)
+
+    def test_explanation_prompts_for_missing_subtitle_and_reports_empty_reply(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(())
+        session = svc.TutorSession(llm)
+        spoken = Mock()
+        request = 'Can you explain the whole sentence?'
+        outcome = session.run_turn(request, on_clause=spoken)
+        llm.stream_chat.assert_not_called()
+        self.assertIn('subtitle', outcome.assistant)
+        spoken.assert_called_once_with(outcome.assistant)
+
+        session.update_context({'sentence': '全部食べてしまった。'})
+        spoken.reset_mock()
+        outcome = session.run_turn(request, on_clause=spoken)
+        self.assertIn('try again', outcome.assistant.lower())
+        spoken.assert_called_once_with(outcome.assistant)
 
     def test_grounded_context_and_stt_prompt(self):
         ctx = svc.normalize_context({
