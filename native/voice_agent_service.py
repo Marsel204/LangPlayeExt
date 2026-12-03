@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,9 @@ SYSTEM_PROMPT = (
     "Trust the grounded subtitle, kana reading, romaji, dictionary gloss, and grammar metadata provided in the context. "
     "For a whole-sentence explanation, translate the Line first, then explain its key words and grammar. "
     "If a Selected phrase is provided, treat it as the subject of brief questions unless the user asks about another part or the whole line. "
-    "Quote Japanese in its original script. Give kana or romaji only when asked and only if you are confident in the reading. "
+    "Your answer is read aloud by Japanese and English voices. Write each Japanese example once, in Japanese script, even when asked to read it aloud. "
+    "The application can read the selected Japanese aloud. Keep every Japanese term in Japanese script, including individual parts of a phrase. "
+    "If asked for romaji, put it in a separate final sentence starting with 'Romaji:' for the transcript. "
     "Use Prev and Next only as context unless the user asks about them. "
     "If the user refers to a subtitle you do not have, ask them to select it. "
     "For meaning, grammar, nuance, or reading questions, answer directly without tools."
@@ -199,6 +202,27 @@ _JAPANESE_WORD = rf"[0-9０-９]*{_JAPANESE_CHAR}+"
 _JAPANESE_SPEECH_RE = re.compile(
     rf"({_JAPANESE_WORD}(?:[、。！？…「」『』（）\s]+{_JAPANESE_WORD})*[、。！？…]*)"
 )
+_READING_AFTER_JAPANESE_RE = re.compile(rf"({_JAPANESE_CHAR}[、。！？…「」『』\"'”’\s]*)[（(]([^()（）]+)[)）]")
+_READING_LINE_RE = re.compile(
+    r"^(?:(?:the\s+)?(?:romaji|rōmaji|romanization|reading|kana)(?:\s+(?:for|of)\s+[^:.!?]+?)?"
+    r"(?:\s*[:：]\s*|\s+is\s+)|in\s+(?:romaji|rōmaji)[,:]\s*|"
+    r"(?:it|this|the word|the phrase)\s+is pronounced\s+|kana\s+reads\s+)(.+)$",
+    re.IGNORECASE,
+)
+_QUOTED_READING_RE = re.compile(
+    r"(?:(?P<read>\b(?:please\s+)?(?:read|say|pronounce))\s+|"
+    r"(?P<subject>\b(?:the|this)\s+(?:phrase|word|sentence|line))\s+)?"
+    r'(?:"([^"]+)"|“([^”]+)”)',
+    re.IGNORECASE,
+)
+_JAPANESE_REFERENCE_RE = re.compile(r"\b(?:the|this|that)\s+(?:phrase|word|sentence|line|expression)\s*$", re.IGNORECASE)
+_READING_GLOSS_RE = re.compile(r"^([\w\s’'-]+?)\s+(means\b.+|translates\s+to\b.+)", re.IGNORECASE)
+_ROMAJI_WORD_RE = re.compile(r"(?:(?:sh|ch|ts|[kgnhbpmr]y|[bdfghjkmnprstvwz])?[aiueo]|n'?|([bcdfgkpstz])(?=\1))+")
+_ROMAJI_CUE_RE = re.compile(r"(?:sh|ch|ts|[kgnhbpmr]y)[aiueo]|(?:ou|uu|ii|ee|aa|kk|ss|tt|pp)")
+_ENGLISH_READING_NOTE_WORDS = frozenset({
+    "a", "an", "and", "are", "be", "do", "for", "he", "i", "in", "is", "it", "me",
+    "no", "of", "one", "or", "she", "so", "the", "to", "us", "was", "we", "you",
+})
 
 
 def clean_for_speech(text: str) -> str:
@@ -206,6 +230,83 @@ def clean_for_speech(text: str) -> str:
     text = _TOOL_XML_RE.sub("", text)
     text = _MARKDOWN_RE.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_romaji_reading(text: str) -> str:
+    unaccented = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return " ".join(unaccented.lower().strip(" \"'“”‘’.,;:!?。、？！").replace("’", "'").replace("-", " ").split())
+
+
+def spoken_tutor_clause(
+    clause: str, romaji_hints: tuple[str, ...], reading_target: str, spoken_japanese: set[str],
+) -> str:
+    def is_reading(note: str, *, labeled: bool = False, bare: bool = False) -> bool:
+        reading = normalize_romaji_reading(note)
+        if not reading:
+            return False
+        if (labeled or len(reading) >= 4) and any(f" {reading} " in f" {hint} " for hint in romaji_hints):
+            return True
+        words = reading.split()
+        has_romaji_cue = _ROMAJI_CUE_RE.search(reading)
+        if not labeled and (_ENGLISH_READING_NOTE_WORDS.intersection(words) or (len(words) < 2 and not has_romaji_cue)):
+            return False
+        if bare and (len(words) < 2 or (len(words) < 4 and not has_romaji_cue)):
+            return False
+        return all(_ROMAJI_WORD_RE.fullmatch(word) for word in words)
+
+    labeled_reading = _READING_LINE_RE.fullmatch(clause)
+    if (labeled_reading and is_reading(labeled_reading[1], labeled=True)) or is_reading(clause, bare=True):
+        if spoken_japanese or not reading_target:
+            return ""
+        clause = reading_target
+    if spoken_japanese:
+        if re.fullmatch(
+            r"(?:I (?:can't|cannot) (?:read audio|read it aloud|speak)(?: directly)?(?: here)?|"
+            r"(?:please )?use the (?:player's )?read[- ]aloud (?:button|feature)|"
+            r"(?:(?:let us|let's|I will|please) )?read (?:this|the) (?:phrase|sentence|line|part)(?: now)?|"
+            r"(?:please )?select the text in the player to hear it)[.!]?", clause, re.IGNORECASE,
+        ):
+            return ""
+        gloss = _READING_GLOSS_RE.fullmatch(clause)
+        if gloss and len(gloss[1].split()) >= 3 and is_reading(gloss[1], labeled=True):
+            clause = f"That phrase {gloss[2]}"
+
+    def omit_reading_note(match: re.Match[str]) -> str:
+        labeled = _READING_LINE_RE.fullmatch(match[2])
+        note = labeled[1] if labeled else match[2]
+        return match[1] if is_reading(note, labeled=labeled is not None) else match[0]
+
+    clause = _READING_AFTER_JAPANESE_RE.sub(omit_reading_note, clause)
+
+    def omit_quoted_reading(match: re.Match[str]) -> str:
+        note = match[3] or match[4]
+        if not is_reading(note, labeled=bool(match["read"])):
+            return match[0]
+        if match["read"]:
+            return "" if spoken_japanese else reading_target
+        return match["subject"] or "that phrase"
+
+    clause = _QUOTED_READING_RE.sub(omit_quoted_reading, clause)
+    english_prose = any(char.isalnum() for char in _JAPANESE_SPEECH_RE.sub("", clause))
+
+    def japanese_key(text: str) -> str:
+        return re.sub(r"[^\w]", "", unicodedata.normalize("NFKC", text))
+
+    target_key = japanese_key(reading_target)
+
+    def quote_japanese_once(match: re.Match[str]) -> str:
+        key = japanese_key(match[0])
+        repeats_target = len(target_key) > 1 and target_key in spoken_japanese and target_key in key
+        if key in spoken_japanese or repeats_target:
+            preceding = clause[:match.start()].rstrip(" \"'“‘「『")
+            if not english_prose or _JAPANESE_REFERENCE_RE.search(preceding):
+                return ""
+            return "that phrase"
+        spoken_japanese.add(key)
+        return match[0]
+
+    spoken = _JAPANESE_SPEECH_RE.sub(quote_japanese_once, clause)
+    return clean_for_speech(re.sub(r'""|“”|「」|『』', "", spoken))
 
 
 def is_noise_hallucination(text: str) -> bool:
@@ -226,8 +327,10 @@ def extract_ready_clauses(buffer: str, min_comma_words: int = 5) -> tuple[list[s
     remaining = buffer
     while remaining:
         match = None
-        for m in re.finditer(r"([.?!,;:。？！])", remaining):
-            punct = m.group(1)
+        for m in re.finditer(r'\([^)]*(?:\)|$)|（[^）]*(?:）|$)|"[^"]*(?:"|$)|“[^”]*(?:”|$)|[.?!,;:。？！]', remaining):
+            punct = m[0]
+            if punct.startswith(("(", "（", '"', "“")):
+                continue
             idx = m.end()
             if punct in ".," and idx < len(remaining) and remaining[idx].isdigit():
                 continue
@@ -696,6 +799,27 @@ class TutorSession:
         messages.extend(history)
         messages.append({"role": "user", "content": user_content})
 
+        romaji_hints = tuple(normalize_romaji_reading(ctx.get(key, "")) for key in ("romaji", "sentenceRomaji"))
+        reading_target = ctx.get("selectedPhrase") or ctx.get("activeWord") or ctx.get("sentence") or ""
+        explicit_japanese = _JAPANESE_SPEECH_RE.search(user_text)
+        if explicit_japanese:
+            reading_target = explicit_japanese[0]
+        elif re.search(r"\b(?:whole|entire)\s+(?:sentence|line|subtitle)\b", user_text, re.IGNORECASE):
+            reading_target = ctx.get("sentence") or reading_target
+        spoken_japanese: set[str] = set()
+
+        def speak_model_clause(clause: str) -> None:
+            nonlocal first_clause_ts
+            spoken = spoken_tutor_clause(clause, romaji_hints, reading_target, spoken_japanese)
+            if spoken:
+                if first_clause_ts is None:
+                    first_clause_ts = time.perf_counter()
+                if on_clause:
+                    on_clause(spoken)
+
+        if reading_target and re.search(r"\b(?:read|reading|pronounce|pronunciation|romaji)\b", user_text, re.IGNORECASE):
+            speak_model_clause(reading_target)
+
         buf = ""
         parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
@@ -725,10 +849,7 @@ class TutorSession:
             buf += token
             ready, buf = extract_ready_clauses(buf, min_comma_words=5)
             for clause in ready:
-                if first_clause_ts is None:
-                    first_clause_ts = time.perf_counter()
-                if on_clause:
-                    on_clause(clause)
+                speak_model_clause(clause)
 
         if cancel_event and cancel_event.is_set():
             return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
@@ -769,10 +890,7 @@ class TutorSession:
         if not assistant_text:
             assistant_text = tail = "I couldn't get a response. Please try again."
         if tail:
-            if first_clause_ts is None:
-                first_clause_ts = time.perf_counter()
-            if on_clause:
-                on_clause(tail)
+            speak_model_clause(tail)
 
         if assistant_text and not (cancel_event and cancel_event.is_set()):
             self._append_turn(user_text, assistant_text, hist_gen)

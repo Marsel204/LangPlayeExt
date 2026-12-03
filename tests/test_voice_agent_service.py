@@ -194,6 +194,54 @@ class VoiceAgentUnitTests(unittest.TestCase):
         self.assertIn('try again', outcome.assistant.lower())
         spoken.assert_called_once_with(outcome.assistant)
 
+    def test_tutor_speaks_japanese_once_and_keeps_romaji_in_chat(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(
+            {'choices': [{'delta': {'content': text}}]}
+            for text in ('勉強します (benkyou ', 'shimasu) means to study. ',
+                         'The romaji for this phrase is benkyou shimasu. ',
+                         '勉強します。 ', 'Here, 学ぶ (to learn) is a related verb.')
+        )
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '今日は勉強します。', 'selectedPhrase': '勉強します'})
+        spoken = []
+        response = session.run_turn('Explain this phrase.', on_clause=spoken.append)
+        self.assertEqual(spoken, ['勉強します means to study.', 'Here, 学ぶ (to learn) is a related verb.'])
+        self.assertIn('benkyou shimasu', response.assistant)
+
+    def test_tutor_reads_the_selected_japanese_when_model_answers_in_romaji(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter([
+            {'choices': [{'delta': {'content': 'The reading is tabete shimatta.'}}]},
+        ])
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '全部食べてしまった。', 'selectedPhrase': '食べてしまった'})
+        spoken = []
+        response = session.run_turn('How do you read this?', on_clause=spoken.append)
+        self.assertEqual(spoken, ['食べてしまった'])
+        self.assertEqual(response.assistant, 'The reading is tabete shimatta.')
+
+    def test_read_aloud_skips_quoted_and_unlabeled_romaji(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(
+            {'choices': [{'delta': {'content': text}}]}
+            for text in ('Please read "kinou keeki o zenbu tabete shimatta." ',
+                         'The phrase "tabete shimatta" means "ate it all". ',
+                         'Kinou keeki o zenbu tabete shimatta. Kana reads tabete shimatta. ',
+                         "Let's read this sentence now. 全部食べてしまった。 ",
+                         'The phrase "食べてしまった" can express regret. ',
+                         'Kara to o urome means "fill in the blanks". ',
+                         'Here, 勉強 (benkyou) means study. Make more.')
+        )
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '昨日ケーキを全部食べてしまった。', 'selectedPhrase': '食べてしまった'})
+        spoken = []
+        session.run_turn('Read this phrase aloud and explain it.', on_clause=spoken.append)
+        self.assertEqual(spoken, [
+            '食べてしまった', 'The phrase means "ate it all".', 'The phrase can express regret.',
+            'That phrase means "fill in the blanks".', 'Here, 勉強 means study.', 'Make more.',
+        ])
+
     def test_grounded_context_and_stt_prompt(self):
         ctx = svc.normalize_context({
             'sentence': '昨日ケーキを全部食べてしまった。',
