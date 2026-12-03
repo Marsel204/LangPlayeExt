@@ -165,6 +165,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const routerStatusText = document.getElementById('9router-status-text');
   const serverUrl = document.getElementById('server-url');
   const autoStartServer = document.getElementById('auto-start-server');
+  const voiceAgentUrl = document.getElementById('voice-agent-url');
+  const voiceAgentAutoPause = document.getElementById('voice-agent-autopause');
+  const voiceAgentAutoStart = document.getElementById('voice-agent-autostart');
+  const testVoiceAgentBtn = document.getElementById('test-voice-agent-btn');
+  const voiceAgentStatusText = document.getElementById('voice-agent-status-text');
   const ankiDeck = document.getElementById('anki-deck');
   const ankiConnectUrl = document.getElementById('ankiconnect-url');
   const readingMode = document.getElementById('reading-mode');
@@ -294,6 +299,9 @@ document.addEventListener('DOMContentLoaded', () => {
     'linguaplay_9router_token_budget',
     'linguaplay_server_url',
     'linguaplay_auto_start_server',
+    'linguaplay_voice_agent_url',
+    'linguaplay_voice_agent_autopause',
+    'linguaplay_voice_agent_autostart',
     'linguaplay_anki_deck',
     'linguaplay_ankiconnect_url',
     'linguaplay_reading_mode',
@@ -313,6 +321,9 @@ document.addEventListener('DOMContentLoaded', () => {
     routerTokenBudget.value = Number.isInteger(res.linguaplay_9router_token_budget) && res.linguaplay_9router_token_budget >= 512 && res.linguaplay_9router_token_budget <= 16384 ? String(res.linguaplay_9router_token_budget) : '';
     if (res.linguaplay_server_url) serverUrl.value = res.linguaplay_server_url;
     autoStartServer.checked = res.linguaplay_auto_start_server !== false;
+    if (voiceAgentUrl && res.linguaplay_voice_agent_url) voiceAgentUrl.value = res.linguaplay_voice_agent_url;
+    if (voiceAgentAutoPause) voiceAgentAutoPause.checked = res.linguaplay_voice_agent_autopause !== false;
+    if (voiceAgentAutoStart) voiceAgentAutoStart.checked = res.linguaplay_voice_agent_autostart === true;
     if (res.linguaplay_anki_deck) ankiDeck.value = res.linguaplay_anki_deck;
     if (res.linguaplay_ankiconnect_url) ankiConnectUrl.value = res.linguaplay_ankiconnect_url;
     if (res.linguaplay_reading_mode) readingMode.value = res.linguaplay_reading_mode;
@@ -378,7 +389,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function formState() {
     return JSON.stringify([routerUrl.value.trim(), routerKey.value.trim(), routerModel.value.trim(), routerEffort.value, routerTokenBudget.value.trim(),
-      serverUrl.value.trim(), autoStartServer.checked, ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
+      serverUrl.value.trim(), autoStartServer.checked,
+      voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787', voiceAgentAutoPause ? voiceAgentAutoPause.checked : true, voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
+      ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
       jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked, readCardSettingsFromForm()]);
   }
 
@@ -433,7 +446,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   cardScreenshot.addEventListener('change', formChanged);
   cardAudio.addEventListener('change', formChanged);
-  for (const field of [serverUrl, ankiDeck, ankiConnectUrl]) field.addEventListener('input', formChanged);
+  for (const field of [serverUrl, voiceAgentUrl, ankiDeck, ankiConnectUrl]) {
+    if (field) field.addEventListener('input', formChanged);
+  }
+  if (voiceAgentAutoPause) voiceAgentAutoPause.addEventListener('change', formChanged);
+  if (voiceAgentAutoStart) voiceAgentAutoStart.addEventListener('change', formChanged);
   for (const [key, field] of Object.entries(ankiCardFields)) {
     if (!field) continue;
     const evt = ['jpSize', 'furiganaScale', 'romajiSize', 'enSize', 'customTags'].includes(key) ? 'input' : 'change';
@@ -504,6 +521,9 @@ document.addEventListener('DOMContentLoaded', () => {
         linguaplay_9router_token_budget: getTokenBudget(),
         linguaplay_server_url: serverUrl.value.trim() || 'http://127.0.0.1:8000',
         linguaplay_auto_start_server: autoStartServer.checked,
+        linguaplay_voice_agent_url: voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787',
+        linguaplay_voice_agent_autopause: voiceAgentAutoPause ? voiceAgentAutoPause.checked : true,
+        linguaplay_voice_agent_autostart: voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
         linguaplay_anki_deck: ankiDeck.value.trim() || 'LinguaPlay',
         linguaplay_ankiconnect_url: ankiConnectUrl.value.trim() || 'http://127.0.0.1:8765',
         linguaplay_reading_mode: readingMode.value,
@@ -513,7 +533,7 @@ document.addEventListener('DOMContentLoaded', () => {
         linguaplay_card_audio: cardAudio.checked,
         linguaplay_anki_card_settings: readCardSettingsFromForm()
       };
-      await allowEndpointAccess([endpoint.href, submittedValues.linguaplay_server_url, submittedValues.linguaplay_ankiconnect_url]);
+      await allowEndpointAccess([endpoint.href, submittedValues.linguaplay_server_url, submittedValues.linguaplay_voice_agent_url, submittedValues.linguaplay_ankiconnect_url]);
     } catch (error) {
       routerStatusText.textContent = error.message;
       routerStatusText.style.color = 'var(--status-error)';
@@ -792,6 +812,32 @@ document.addEventListener('DOMContentLoaded', () => {
 
   loadRouterModelsBtn.addEventListener('click', () => checkRouter(true));
   testRouterBtn.addEventListener('click', () => checkRouter(false));
+
+  // Test the optional Live Voice Agent
+  if (testVoiceAgentBtn && voiceAgentStatusText) {
+    testVoiceAgentBtn.addEventListener('click', async () => {
+      voiceAgentStatusText.textContent = 'Testing Live Voice Agent…';
+      voiceAgentStatusText.style.color = 'var(--status-info)';
+      const url = voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787';
+      try {
+        await allowEndpointAccess([url]);
+        const result = await new Promise(resolve => {
+          chrome.runtime.sendMessage({ action: 'TEST_VOICE_AGENT', url }, res => {
+            const err = chrome.runtime?.lastError;
+            resolve(err ? { success: false, error: err.message } : (res || { success: false, error: 'No response from extension worker' }));
+          });
+        });
+        if (!result.success) throw new Error(result.error || 'Live Voice Agent is unreachable');
+        const mode = result.audio ? 'PipeWire audio ready' : 'bridge mode (no audio)';
+        const modelInfo = result.llmModel ? ` · ${result.llmModel}` : '';
+        voiceAgentStatusText.textContent = `Live Voice Agent is online (${mode}${modelInfo}).`;
+        voiceAgentStatusText.style.color = 'var(--status-success)';
+      } catch (error) {
+        voiceAgentStatusText.textContent = `${error.message}. Start native/voice_agent_service.py and retry.`;
+        voiceAgentStatusText.style.color = 'var(--status-error)';
+      }
+    });
+  }
 
   // Test the optional Sudachi parser
   testServerBtn.addEventListener('click', async () => {

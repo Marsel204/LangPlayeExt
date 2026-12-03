@@ -650,6 +650,14 @@ content_code = r"""/**
   let closeExplainerVideo = () => {};
   let syncExplainerTranslation = () => {};
   let syncExplainerQa = () => {};
+  let voiceAgentPort = null;
+  let voiceAgentState = 'off';
+  let voiceAgentDetail = '';
+  let voiceAgentAutoPause = true;
+  let voiceAgentPausedVideo = false;
+  let lastVoiceContextJson = '';
+  let syncVoiceAgentContext = () => {};
+  let disconnectVoiceAgent = () => {};
   // Word status: an explicit choice wins; saved cards count as learning.
   let wordStatus = {};
   // Choices not yet confirmed by storage: word -> {status, seq}. They overlay
@@ -846,9 +854,10 @@ content_code = r"""/**
   let renderedSentence = '';
   let subtitleRenderVersion = 0;
 
-  chrome.storage.local.get(['linguaplay_reading_mode', 'linguaplay_panel_collapsed', 'linguaplay_app_enabled', 'linguaplay_sentence_meaning', 'linguaplay_caption_opacity', 'linguaplay_caption_size', 'linguaplay_caption_position', 'linguaplay_auto_pause', 'linguaplay_word_status', 'linguaplay_cards', 'linguaplay_word_highlight', 'linguaplay_card_screenshot', 'linguaplay_card_audio', 'linguaplay_anki_card_settings'], (res) => {
+  chrome.storage.local.get(['linguaplay_reading_mode', 'linguaplay_panel_collapsed', 'linguaplay_app_enabled', 'linguaplay_sentence_meaning', 'linguaplay_caption_opacity', 'linguaplay_caption_size', 'linguaplay_caption_position', 'linguaplay_auto_pause', 'linguaplay_word_status', 'linguaplay_cards', 'linguaplay_word_highlight', 'linguaplay_card_screenshot', 'linguaplay_card_audio', 'linguaplay_anki_card_settings', 'linguaplay_voice_agent_autopause'], (res) => {
     cardScreenshotEnabled = res.linguaplay_card_screenshot !== false;
     cardAudioEnabled = res.linguaplay_card_audio !== false;
+    voiceAgentAutoPause = res.linguaplay_voice_agent_autopause !== false;
     ankiCardSettings = LinguaPlayAnkiCard.normalizeAnkiCardSettings(res.linguaplay_anki_card_settings);
     autoPauseLines = res.linguaplay_auto_pause === true;
     updateLineDrillControls();
@@ -874,6 +883,7 @@ content_code = r"""/**
     if (area !== 'local') return;
     if (changes.linguaplay_card_screenshot) cardScreenshotEnabled = changes.linguaplay_card_screenshot.newValue !== false;
     if (changes.linguaplay_card_audio) cardAudioEnabled = changes.linguaplay_card_audio.newValue !== false;
+    if (changes.linguaplay_voice_agent_autopause) voiceAgentAutoPause = changes.linguaplay_voice_agent_autopause.newValue !== false;
     if (changes.linguaplay_anki_card_settings) ankiCardSettings = LinguaPlayAnkiCard.normalizeAnkiCardSettings(changes.linguaplay_anki_card_settings.newValue);
     if (changes.linguaplay_word_status || changes.linguaplay_cards || changes.linguaplay_word_highlight) {
       applyWordStatusStorage(Object.fromEntries(Object.entries(changes).map(([key, change]) => [key, change.newValue])), Object.keys(changes));
@@ -2489,6 +2499,7 @@ Respond in JSON only:
       overlay?.classList.remove('active');
       player?.classList.remove('linguaplay-has-japanese');
       updateCaptionTranslation('');
+      syncVoiceAgentContext();
       return;
     }
     overlay?.classList.add('active');
@@ -2543,6 +2554,7 @@ Respond in JSON only:
     });
     if (offset < sentenceText.length) { const tail = document.createElement('span'); tail.textContent = sentenceText.slice(offset); container.appendChild(tail); }
     updateCaptionTranslation(sentenceText);
+    syncVoiceAgentContext();
   }
 
   // The worker shares Google Translate and uses configured AI for sentence fallback.
@@ -3048,11 +3060,12 @@ Respond in JSON only:
       if (definitionBase === base) return;
       definitionBase = base;
       const local = JDICT[base] || JDICT[selected.surface];
-      if (local) { defEl.innerHTML = local; return; }
+      if (local) { defEl.innerHTML = local; syncVoiceAgentContext(); return; }
       defEl.textContent = 'Looking up definition…';
       lookupWord(base).then(meaning => meaning || lookupGlosses([base]).then(meanings => meanings.get(base) || '')).then(meaning => {
         if (drawerContextVersion !== contextVersion || definitionBase !== base) return;
         defEl.textContent = meaning || 'No definition. Ask Sensei for help with this word.';
+        syncVoiceAgentContext();
       });
     }
 
@@ -3081,6 +3094,7 @@ Respond in JSON only:
           if (sentRomajiEl) sentRomajiEl.innerHTML = html;
           if (chatRomajiEl) chatRomajiEl.innerHTML = html;
         }
+        syncVoiceAgentContext();
       });
       refreshDrawerParsing();
     }
@@ -3113,6 +3127,7 @@ Respond in JSON only:
         renderGrammarPatterns('', contextVersion);
       }
     }
+    syncVoiceAgentContext();
 
     aiResults.innerHTML = '';
     aiResults.style.display = 'none';
@@ -3299,6 +3314,7 @@ Respond in JSON only:
     } catch (e) {}
 
     if (!isAppEnabled) {
+      disconnectVoiceAgent();
       closeExplainerVideo();
       clearLineBoundary();
       activeAnalysis = null;
@@ -3515,6 +3531,7 @@ Respond in JSON only:
           <option value="hidden">Japanese only</option>
         </select>
         <button type="button" class="linguaplay-bar-btn" id="linguaplay-jimaku-btn" aria-controls="linguaplay-subtitle-panel" title="Subtitle sources, timing, size, position and opacity">Subtitles</button>
+        <button type="button" class="linguaplay-bar-btn" id="linguaplay-voice-btn" aria-pressed="false" data-voice-state="off" title="Start Live Sensei voice agent"><span class="lp-voice-dot" aria-hidden="true"></span><span id="linguaplay-voice-label">Live</span></button>
         <details id="linguaplay-more-menu">
           <summary id="linguaplay-more-trigger" class="linguaplay-toolbar-icon" aria-label="More LinguaPlay controls" title="More controls">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
@@ -3698,6 +3715,264 @@ Respond in JSON only:
     document.getElementById('linguaplay-repeat-btn').addEventListener('click', () => replayCurrentLine());
     document.getElementById('linguaplay-loop-btn').addEventListener('click', () => setLineDrill({loop: !loopCurrentLine}));
     document.getElementById('linguaplay-autopause-btn').addEventListener('click', () => setLineDrill({autoPause: !autoPauseLines}));
+
+    // 6b. Live Voice Agent bridge (routed through background.js WebSocket relay)
+    function updateVoiceButtonUI(state, detail = '') {
+      voiceAgentState = state || 'off';
+      voiceAgentDetail = detail || '';
+      const btn = document.getElementById('linguaplay-voice-btn');
+      const label = document.getElementById('linguaplay-voice-label');
+      if (!btn || !label) return;
+      const active = !['off', 'error'].includes(voiceAgentState);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.setAttribute('data-voice-state', voiceAgentState);
+      label.textContent = globalThis.LinguaPlayVoiceAgent?.formatVoiceStateLabel
+        ? globalThis.LinguaPlayVoiceAgent.formatVoiceStateLabel(voiceAgentState)
+        : (active ? 'Live' : 'Live');
+      btn.title = voiceAgentDetail
+        ? `Live Sensei: ${voiceAgentDetail} (click to ${active ? 'stop' : 'start'})`
+        : (active ? 'Stop Live Sensei voice agent' : 'Start Live Sensei voice agent');
+    }
+
+    function getActiveVoiceCue() {
+      const liveSentence = (renderedSentence || activeLiveSentence || '').trim();
+      const drawerOpen = Boolean(playerUI?.drawer && !playerUI.drawer.classList.contains('hidden'));
+      const drawerSentence = (drawerContextSentence || '').trim();
+      const useDrawer = Boolean(drawerOpen && drawerSentence && (!liveSentence || drawerSentence === liveSentence || activeVideoEl?.paused));
+      return { useDrawer, sentence: useDrawer ? drawerSentence : liveSentence };
+    }
+
+    function buildLiveVoiceSnapshot() {
+      const { useDrawer, sentence } = getActiveVoiceCue();
+      let prevLine = '';
+      let nextLine = '';
+      if (useDrawer) {
+        prevLine = drawerContextNeighbors?.previous || '';
+        nextLine = drawerContextNeighbors?.next || '';
+      } else if (sentence) {
+        const idx = currentSubIndex >= 0 && subtitleTimeline[currentSubIndex]?.text?.trim() === sentence
+          ? currentSubIndex
+          : subtitleTimeline.findIndex(cue => cue.text?.trim() === sentence);
+        if (idx >= 0) {
+          prevLine = subtitleTimeline[idx - 1]?.text || '';
+          nextLine = subtitleTimeline[idx + 1]?.text || '';
+        }
+      }
+      const sentEnEl = document.getElementById('lp-sentence-en');
+      const sentEnText = useDrawer ? (sentEnEl?.textContent?.trim() || '') : '';
+      const cleanSentEn = cachedTranslation(sentence)
+        || (sentEnText && !sentEnText.includes('Translating') && !sentEnText.includes('unavailable') ? sentEnText : '');
+      const word = useDrawer ? (drawerActiveWord || document.getElementById('lp-active-word')?.textContent || '').trim() : '';
+      const defEl = document.getElementById('lp-active-def');
+      const defText = useDrawer ? (defEl?.textContent?.trim() || '') : '';
+      const cleanDef = defText && !defText.includes('Looking up') && !defText.includes('No definition') ? defText : '';
+      const detector = getGrammarDetector();
+      const grammarMatches = useDrawer && drawerGrammarMatches?.length
+        ? drawerGrammarMatches
+        : (sentence && detector ? detector.detectGrammarPatterns(sentence) : []);
+      let sentenceRomaji = useDrawer ? (document.getElementById('lp-sentence-romaji')?.textContent?.trim() || '') : '';
+      if (!sentenceRomaji && sentence) {
+        try {
+          const toks = tokenize(sentence);
+          sentenceRomaji = toks.map(t => t.romaji || '').filter(Boolean).join(' ');
+        } catch {}
+      }
+      const raw = {
+        videoTitle: document.title || '',
+        sentence,
+        sentenceRomaji,
+        sentenceEn: cleanSentEn,
+        previousLine: prevLine,
+        nextLine,
+        activeWord: word,
+        furigana: useDrawer ? (drawerActiveReading?.furigana || '') : '',
+        romaji: useDrawer ? (drawerActiveReading?.romaji || '') : '',
+        meaning: cleanDef,
+        grammarMatches,
+        playbackRate: activeVideoEl?.playbackRate || 1
+      };
+      return globalThis.LinguaPlayVoiceAgent?.buildVoiceContextPayload
+        ? globalThis.LinguaPlayVoiceAgent.buildVoiceContextPayload(raw)
+        : raw;
+    }
+
+    syncVoiceAgentContext = function syncVoiceContext(force = false) {
+      if (!voiceAgentPort) return;
+      const context = buildLiveVoiceSnapshot();
+      const serialized = JSON.stringify(context);
+      if (!force && serialized === lastVoiceContextJson) return;
+      lastVoiceContextJson = serialized;
+      try { voiceAgentPort.postMessage({ type: 'context', context }); } catch {}
+    };
+
+    disconnectVoiceAgent = function stopVoiceAgent(nextState = 'off', detail = '') {
+      const port = voiceAgentPort;
+      voiceAgentPort = null;
+      lastVoiceContextJson = '';
+      voiceAgentPausedVideo = false;
+      if (port) {
+        try { port.disconnect(); } catch {}
+      }
+      updateVoiceButtonUI(nextState, detail);
+    };
+
+    async function handleVoiceToolCall(msg) {
+      const voiceApi = globalThis.LinguaPlayVoiceAgent;
+      if (!voiceApi?.executeVoiceToolCall) return;
+      const result = await voiceApi.executeVoiceToolCall(msg.name, msg.arguments, {
+        pauseVideo: () => {
+          if (!activeVideoEl) return false;
+          activeVideoEl.pause();
+          return true;
+        },
+        playVideo: async () => {
+          if (!activeVideoEl) return false;
+          try {
+            const p = activeVideoEl.play();
+            if (p && typeof p.then === 'function') await p;
+            voiceAgentPausedVideo = false;
+            return !activeVideoEl.paused;
+          } catch {
+            return false;
+          }
+        },
+        replayCurrentLine: async () => {
+          const index = currentSubIndex >= 0 ? currentSubIndex : lastLineIndex;
+          const cue = subtitleTimeline[index];
+          if (!isAppEnabled || !activeVideoEl || !cue) return false;
+          autoPausedIndex = -1;
+          activeVideoEl.currentTime = cue.start + timingOffset;
+          try {
+            const p = activeVideoEl.play();
+            if (p && typeof p.then === 'function') await p;
+            voiceAgentPausedVideo = false;
+            return !activeVideoEl.paused;
+          } catch {
+            return false;
+          }
+        },
+        seekRelative: (seconds) => {
+          if (!activeVideoEl) return false;
+          const dur = Number.isFinite(activeVideoEl.duration) ? activeVideoEl.duration : Infinity;
+          activeVideoEl.currentTime = Math.max(0, Math.min(dur, (activeVideoEl.currentTime || 0) + seconds));
+          return true;
+        },
+        setPlaybackRate: (rate) => {
+          if (!activeVideoEl) return false;
+          activeVideoEl.playbackRate = rate;
+          syncVoiceAgentContext();
+          return true;
+        },
+        markWordStatus: async (word, status) => {
+          const result = await setWordStatus(word, status);
+          return Boolean(result?.success);
+        },
+        saveAnkiCard: async (word) => {
+          const { useDrawer, sentence } = getActiveVoiceCue();
+          const useDrawerWord = Boolean(useDrawer && word === drawerActiveWord);
+          const reading = (useDrawerWord && drawerActiveReading?.furigana)
+            ? drawerActiveReading
+            : getWordReading(word);
+          const rawDef = useDrawerWord ? (document.getElementById('lp-active-def')?.textContent?.trim() || '') : '';
+          const def = rawDef && !rawDef.includes('Looking up') && !rawDef.includes('No definition') ? rawDef : '';
+          const sentEn = cachedTranslation(sentence) || '';
+          const detector = getGrammarDetector();
+          const grammarMatches = sentence && detector ? detector.detectGrammarPatterns(sentence) : [];
+          const grammarNote = grammarMatches.slice(0, 2).map(m => `${m.level} ${m.pattern}: ${m.meaning}`).join(' · ').slice(0, 400);
+          const card = {
+            word,
+            reading: reading.furigana || '',
+            romaji: reading.romaji || '',
+            meaning: def,
+            sentence,
+            sentence_en: sentEn,
+            date: new Date().toISOString(),
+            ...(grammarNote ? { grammar_note: grammarNote } : {})
+          };
+          const [local, anki] = await Promise.all([
+            sendOwnedMessage('SAVE_CARD', { card }),
+            addCardToAnki(cardAnkiFields(card, escapeHtmlText(def)), [])
+          ]);
+          const ok = Boolean(local?.success || anki?.success);
+          const detail = local?.success && anki?.success
+            ? 'saved to Anki and local collection'
+            : anki?.success
+              ? 'saved to Anki'
+              : local?.success
+                ? 'saved locally'
+                : 'save failed';
+          return { ok, result: detail };
+        }
+      });
+      if (voiceAgentPort) {
+        try {
+          voiceAgentPort.postMessage({ type: 'tool_result', id: msg.id, ...result });
+        } catch {}
+      }
+    }
+
+    function connectVoiceAgent() {
+      if (voiceAgentPort || !chrome.runtime?.connect) return;
+      updateVoiceButtonUI('connecting', 'Connecting to Live Voice Agent…');
+      let port;
+      try {
+        port = chrome.runtime.connect({ name: 'linguaplay-voice-agent' });
+      } catch (err) {
+        updateVoiceButtonUI('error', err?.message || 'Could not connect');
+        showHud('Live Voice Agent unavailable');
+        return;
+      }
+      voiceAgentPort = port;
+      lastVoiceContextJson = '';
+      port.onMessage.addListener(msg => {
+        if (voiceAgentPort !== port || !msg || typeof msg !== 'object') return;
+        if (msg.type === 'state') {
+          const st = String(msg.state || 'off');
+          const detail = String(msg.detail || '');
+          updateVoiceButtonUI(st, detail);
+          if (st === 'paused' || st === 'connecting' || st === 'starting') {
+            lastVoiceContextJson = '';
+          }
+          if (st === 'listening' && lastVoiceContextJson === '') {
+            syncVoiceAgentContext(true);
+          }
+          if (st === 'hearing' && voiceAgentAutoPause && activeVideoEl && !activeVideoEl.paused) {
+            activeVideoEl.pause();
+            voiceAgentPausedVideo = true;
+          }
+          if (st === 'error') {
+            showHud(`⚠️ Live Agent: ${detail || 'Unavailable'}`);
+          }
+        } else if (msg.type === 'tool_call') {
+          void handleVoiceToolCall(msg);
+        } else if (msg.type === 'turn') {
+          const userLine = typeof msg.user === 'string' ? msg.user.trim() : '';
+          const replyLine = typeof msg.assistant === 'string' ? msg.assistant.trim() : '';
+          if (userLine) {
+            appendChatMessage('user', `🎙 ${userLine}`);
+            senseiChatHistory.push({ role: 'user', content: userLine });
+          }
+          if (replyLine) {
+            appendChatMessage('sensei', replyLine);
+            senseiChatHistory.push({ role: 'assistant', content: replyLine });
+          }
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        if (voiceAgentPort !== port) return;
+        voiceAgentPort = null;
+        lastVoiceContextJson = '';
+        voiceAgentPausedVideo = false;
+        if (voiceAgentState !== 'error') updateVoiceButtonUI('off', '');
+      });
+      try { port.postMessage({ type: 'cmd', cmd: 'start' }); } catch {}
+      syncVoiceAgentContext(true);
+    }
+
+    document.getElementById('linguaplay-voice-btn')?.addEventListener('click', () => {
+      if (voiceAgentPort) disconnectVoiceAgent('off', '');
+      else connectVoiceAgent();
+    });
     document.getElementById('linguaplay-highlight-btn').addEventListener('click', () => {
       wordHighlightEnabled = !wordHighlightEnabled;
       chrome.storage.local.set({linguaplay_word_highlight: wordHighlightEnabled});
@@ -4162,6 +4437,7 @@ Timing offset set to ${timingOffset >= 0 ? '+' : ''}${timingOffset.toFixed(1)}s`
 
     function closeStudy() {
       drawer.classList.add('hidden'); ensureDrawerPlacement();
+      syncVoiceAgentContext();
       if (selectedTokenElement?.isConnected) selectedTokenElement.focus({preventScroll: true});
       else playerUI.visibilityToggle?.focus({preventScroll: true});
     }
@@ -5665,7 +5941,7 @@ Respond with ONLY valid JSON:
   }
   // A seek invalidates the timer at once; timeupdate arms a new one afterwards.
   function onVideoSeeking() { clearLineBoundary(); }
-  function onVideoRateChange() { if (loopCurrentLine || autoPauseLines) armLineBoundary(); }
+  function onVideoRateChange() { if (loopCurrentLine || autoPauseLines) armLineBoundary(); syncVoiceAgentContext(); }
   function replayCurrentLine() {
     const index = currentSubIndex >= 0 ? currentSubIndex : lastLineIndex;
     const cue = subtitleTimeline[index];
@@ -5701,6 +5977,7 @@ Respond with ONLY valid JSON:
     captionTranslationFailures.clear(); clearCaptionRetry();
     clearLineBoundary(); loopCurrentLine = false; autoPausedIndex = -1; lastLineIndex = -1; updateLineDrillControls();
     if (cardRecording) cardRecording.aborted = true;
+    if (leaving) disconnectVoiceAgent('off', '');
     closeExplainerVideo();
     drawerGrammarMatches = [];
     if (playerUI?.subtitlePanel) playerUI.subtitlePanel.hidden = true;

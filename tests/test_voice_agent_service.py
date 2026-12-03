@@ -1,0 +1,504 @@
+"""Stdlib unit + real HTTP/WebSocket + native-host tests for LinguaPlay Live Voice Agent."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import http.server
+import importlib.util
+import io
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('voice_agent_service', ROOT / 'native/voice_agent_service.py')
+svc = importlib.util.module_from_spec(spec)
+sys.modules['voice_agent_service'] = svc
+spec.loader.exec_module(svc)
+
+host_spec = importlib.util.spec_from_file_location('native_host', ROOT / 'native/native_host.py')
+native_host = importlib.util.module_from_spec(host_spec)
+host_spec.loader.exec_module(native_host)
+
+
+def _client_ws_frame(text: str) -> bytes:
+    payload = text.encode('utf-8')
+    mask = b'\x12\x34\x56\x78'
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack('!H', n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack('!Q', n))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+async def _client_ws_connect(host: str, port: int, origin: str):
+    reader, writer = await asyncio.open_connection(host, port)
+    key = base64.b64encode(b'linguaplay-test!').decode('latin1')
+    req = (
+        f'GET /ws HTTP/1.1\r\n'
+        f'Host: {host}:{port}\r\n'
+        f'Upgrade: websocket\r\n'
+        f'Connection: Upgrade\r\n'
+        f'Origin: {origin}\r\n'
+        f'Sec-WebSocket-Key: {key}\r\n'
+        f'Sec-WebSocket-Version: 13\r\n\r\n'
+    ).encode('latin1')
+    writer.write(req)
+    await writer.drain()
+    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), timeout=3.0)
+    return head.decode('latin1'), reader, writer
+
+
+class _MockLLMServer:
+    """Minimal OpenAI-compatible SSE server for deterministic tests."""
+
+    def __init__(self):
+        self.received: list[dict] = []
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                parent.received.append(body)
+                last_user = body['messages'][-1]['content']
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                if 'mark' in last_user.lower() and 'known' in last_user.lower():
+                    chunks = [
+                        {'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'mark_word_status', 'arguments': '{"word": "諦める", '}}]}}]},
+                        {'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '"status": "known"}'}}]}}]},
+                    ]
+                else:
+                    chunks = [
+                        {'choices': [{'delta': {'content': 'It adds regret, '}}]},
+                        {'choices': [{'delta': {'content': 'showing they finished all the cake by accident.'}}]},
+                    ]
+                for ch in chunks:
+                    self.wfile.write(f'data: {json.dumps(ch, ensure_ascii=False)}\n\n'.encode('utf-8'))
+                    self.wfile.flush()
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+
+        self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class VoiceAgentUnitTests(unittest.TestCase):
+    def test_fast_path_commands_and_non_commands(self):
+        ctx = {'activeWord': '懐かしい', 'playbackRate': 1.0}
+        self.assertEqual(svc.match_fast_command('Pause the video please.', ctx)['name'], 'pause_video')
+        self.assertEqual(svc.match_fast_command('resume', ctx)['name'], 'play_video')
+        self.assertEqual(svc.match_fast_command('Replay that line!', ctx)['name'], 'replay_current_line')
+        self.assertEqual(svc.match_fast_command('Jump back five seconds', ctx)['arguments'], {'seconds': -5})
+        self.assertEqual(svc.match_fast_command('Forward 10 seconds', ctx)['arguments'], {'seconds': 10})
+        self.assertEqual(svc.match_fast_command('Slow down to 75 percent', ctx)['arguments'], {'rate': 0.75})
+        self.assertEqual(svc.match_fast_command('normal speed', ctx)['arguments'], {'rate': 1.0})
+        self.assertEqual(svc.match_fast_command('add to anki', ctx)['arguments'], {'word': '懐かしい'})
+        self.assertIsNone(svc.match_fast_command('Why did they say 食べてしまった?', ctx))
+        self.assertIsNone(svc.match_fast_command('add to anki', {}))
+
+    def test_grounded_context_and_stt_prompt(self):
+        ctx = svc.normalize_context({
+            'sentence': '昨日ケーキを全部食べてしまった。',
+            'sentenceRomaji': 'kinou keeki o zenbu tabete shimatta',
+            'sentenceEn': 'I ended up eating all the cake yesterday.',
+            'activeWord': '食べてしまった',
+            'furigana': 'たべてしまった',
+            'romaji': 'tabete shimatta',
+            'meaning': 'ate completely (regret)',
+            'grammarMatches': [{'level': 'N4', 'pattern': '〜てしまう', 'meaning': 'completion / regret'}],
+        })
+        grounded = svc.build_grounded_context(ctx)
+        self.assertIn('食べてしまった', grounded)
+        self.assertIn('たべてしまった', grounded)
+        self.assertIn('N4 〜てしまう', grounded)
+        prompt = svc.build_stt_prompt(ctx)
+        self.assertIn('tabete shimatta', prompt)
+        self.assertLessEqual(len(prompt), 220)
+
+    def test_origin_and_tool_validation(self):
+        self.assertTrue(svc.is_allowed_origin(None))
+        self.assertTrue(svc.is_allowed_origin('http://127.0.0.1:8787'))
+        self.assertTrue(svc.is_allowed_origin('chrome-extension://abcdefghijklmnopabcdefghijklmnop'))
+        self.assertFalse(svc.is_allowed_origin('https://evil.example'))
+        self.assertFalse(svc.is_allowed_origin('chrome-extension://invalid-id'))
+
+        self.assertEqual(svc.validate_tool_call('seek_relative', {'seconds': -120}), ('seek_relative', {'seconds': -60}))
+        self.assertEqual(svc.validate_tool_call('set_playback_rate', {'rate': 75}), ('set_playback_rate', {'rate': 0.75}))
+        self.assertIsNone(svc.validate_tool_call('run_shell', {'command': 'whoami'}))
+        self.assertIsNone(svc.validate_tool_call('mark_word_status', {'word': '猫', 'status': 'unknown'}))
+
+
+class VoiceAgentServerIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.mock_llm = _MockLLMServer()
+
+    def tearDown(self):
+        self.mock_llm.close()
+
+    def test_http_health_origin_guard_and_ws_end_to_end(self):
+        async def scenario():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1',
+                port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model='test-model',
+                enable_audio=False,
+            )
+            port = await server.start_async()
+            try:
+                # 1. Health check works on loopback
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                def fetch_health(origin_hdr=None):
+                    headers = {'Origin': origin_hdr} if origin_hdr else {}
+                    req = urllib.request.Request(f'http://127.0.0.1:{port}/health', headers=headers)
+                    with opener.open(req, timeout=2.0) as resp:
+                        return json.loads(resp.read().decode('utf-8'))
+
+                health = await asyncio.to_thread(fetch_health)
+                self.assertTrue(health['ok'])
+                self.assertEqual(health['service'], 'linguaplay-voice-agent')
+                self.assertFalse(health['audio'])
+
+                # 2. Untrusted web origin is rejected with 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    await asyncio.to_thread(fetch_health, 'https://evil.example')
+                self.assertEqual(ctx_err.exception.code, 403)
+
+                # 3. Trusted extension WebSocket connects and exchanges context, fast-path, tutor Q&A, and LLM tool calls
+                head, reader, writer = await _client_ws_connect('127.0.0.1', port, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop')
+                self.assertIn('101 Switching Protocols', head)
+                try:
+                    op, raw = await asyncio.wait_for(svc._ws_read_frame(reader), timeout=2.0)
+                    self.assertEqual(op, 1)
+                    hello = json.loads(raw.decode('utf-8'))
+                    self.assertEqual(hello['type'], 'state')
+
+                    # Send grounded context
+                    writer.write(_client_ws_frame(json.dumps({
+                        'type': 'context',
+                        'context': {
+                            'sentence': '昨日ケーキを全部食べてしまった。',
+                            'sentenceRomaji': 'kinou keeki o zenbu tabete shimatta',
+                            'activeWord': '諦める',
+                            'furigana': 'あきらめる',
+                            'romaji': 'akirameru',
+                            'meaning': 'to give up',
+                        },
+                    })))
+                    await writer.drain()
+
+                    # A. Fast-path command (zero LLM requests)
+                    writer.write(_client_ws_frame(json.dumps({'type': 'utterance', 'text': 'Jump back five seconds'})))
+                    await writer.drain()
+                    seen_tool = None
+                    seen_turn = None
+                    for _ in range(10):
+                        _, frame_data = await asyncio.wait_for(svc._ws_read_frame(reader), timeout=3.0)
+                        ev = json.loads(frame_data.decode('utf-8'))
+                        if ev['type'] == 'tool_call':
+                            seen_tool = ev
+                            writer.write(_client_ws_frame(json.dumps({'type': 'tool_result', 'id': ev['id'], 'ok': True, 'spoken': 'Back 5 seconds.'})))
+                            await writer.drain()
+                        elif ev['type'] == 'turn':
+                            seen_turn = ev
+                            break
+                    self.assertEqual(seen_tool['name'], 'seek_relative')
+                    self.assertEqual(seen_tool['arguments'], {'seconds': -5})
+                    self.assertEqual(len(self.mock_llm.received), 0)
+                    self.assertIn('Back 5 seconds', seen_turn['assistant'])
+
+                    # B. Grounded Japanese tutoring turn (hits mock LLM with grounded context)
+                    writer.write(_client_ws_frame(json.dumps({'type': 'utterance', 'text': 'Why did they say 食べてしまった?'})))
+                    await writer.drain()
+                    tutor_turn = None
+                    for _ in range(10):
+                        _, frame_data = await asyncio.wait_for(svc._ws_read_frame(reader), timeout=3.0)
+                        ev = json.loads(frame_data.decode('utf-8'))
+                        if ev['type'] == 'turn':
+                            tutor_turn = ev
+                            break
+                    self.assertEqual(len(self.mock_llm.received), 1)
+                    sent_prompt = self.mock_llm.received[0]['messages'][-1]['content']
+                    self.assertIn('昨日ケーキを全部食べてしまった。', sent_prompt)
+                    self.assertIn('あきらめる', sent_prompt)
+                    self.assertIn('regret', tutor_turn['assistant'])
+
+                    # C. LLM-driven tool call turn
+                    writer.write(_client_ws_frame(json.dumps({'type': 'utterance', 'text': 'Please mark 諦める as known'})))
+                    await writer.drain()
+                    llm_tool = None
+                    llm_tool_turn = None
+                    for _ in range(10):
+                        _, frame_data = await asyncio.wait_for(svc._ws_read_frame(reader), timeout=3.0)
+                        ev = json.loads(frame_data.decode('utf-8'))
+                        if ev['type'] == 'tool_call':
+                            llm_tool = ev
+                            writer.write(_client_ws_frame(json.dumps({'type': 'tool_result', 'id': ev['id'], 'ok': True, 'spoken': 'Marked 諦める as known.'})))
+                            await writer.drain()
+                        elif ev['type'] == 'turn':
+                            llm_tool_turn = ev
+                            break
+                    self.assertEqual(llm_tool['name'], 'mark_word_status')
+                    self.assertEqual(llm_tool['arguments'], {'word': '諦める', 'status': 'known'})
+                    self.assertIn('Marked 諦める as known', llm_tool_turn['assistant'])
+                finally:
+                    writer.close()
+            finally:
+                await server.stop_async()
+
+        asyncio.run(scenario())
+
+    def test_native_host_launches_and_reuses_voice_agent(self):
+        ext_id = 'abcdefghijklmnopabcdefghijklmnop'
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                agent_port = sock.getsockname()[1]
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--agent-no-audio',
+                '--agent-port', str(agent_port),
+                '--agent-llm-url', f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                '--extension-id', ext_id,
+                '--install-dir', str(base / 'native'),
+                '--state-dir', str(base / 'state'),
+                '--user-data-dir', str(base / 'browser'),
+            ], check=True, stdout=subprocess.DEVNULL)
+
+            def call_host(msg):
+                buf = io.BytesIO()
+                native_host.write_message(buf, msg)
+                res = subprocess.run(
+                    [str(base / 'native/launch-server'), f'chrome-extension://{ext_id}/'],
+                    input=buf.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True,
+                )
+                self.assertEqual(res.stderr, b'')
+                return native_host.read_message(io.BytesIO(res.stdout))
+
+            pid = None
+            try:
+                # Wrong port rejected
+                bad = call_host({'action': 'ensure_voice_agent', 'port': agent_port + 1})
+                self.assertFalse(bad['success'])
+
+                first = call_host({'action': 'ensure_voice_agent', 'port': agent_port})
+                self.assertTrue(first['success'], first)
+                self.assertTrue(first['started'])
+                pid = first['pid']
+
+                second = call_host({'action': 'ensure_voice_agent', 'port': agent_port})
+                self.assertTrue(second['success'])
+                self.assertFalse(second['started'])
+            finally:
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+
+    def test_failed_or_timed_out_tool_never_claims_success(self):
+        sess = svc.TutorSession(svc.OpenAICompatClient(f'http://127.0.0.1:{self.mock_llm.port}/v1', 'm'))
+        out_fail = sess.run_turn('pause', on_tool_call=lambda n, a: {'ok': False, 'spoken': 'Video unavailable.'})
+        self.assertEqual(out_fail.assistant, 'Video unavailable.')
+        out_timeout = sess.run_turn('pause', on_tool_call=lambda n, a: None)
+        self.assertNotIn('Paused', out_timeout.assistant)
+        out_llm_fail = sess.run_turn('Please mark 諦める as known', on_tool_call=lambda n, a: {'ok': False})
+        self.assertNotIn('Marked', out_llm_fail.assistant)
+
+    def test_single_owner_routing_and_stale_epoch_cancellation(self):
+        async def scenario():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1', port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model='test-model', enable_audio=False,
+            )
+            port = await server.start_async()
+            try:
+                _, r1, w1 = await _client_ws_connect('127.0.0.1', port, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop')
+                _, r2, w2 = await _client_ws_connect('127.0.0.1', port, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop')
+                try:
+                    await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)  # hello 1
+                    await asyncio.wait_for(svc._ws_read_frame(r2), timeout=2.0)  # hello 2
+
+                    # Tab 1 claims ownership and sets context
+                    w1.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'start'})))
+                    w1.write(_client_ws_frame(json.dumps({'type': 'context', 'context': {'sentence': '一'}})))
+                    # Tab 2 tries to overwrite context without claiming ownership -> ignored
+                    w2.write(_client_ws_frame(json.dumps({'type': 'context', 'context': {'sentence': '二'}})))
+                    await w1.drain()
+                    await w2.drain()
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(server.session.context.get('sentence'), '一')
+
+                    # Fast-path tool goes ONLY to owner (Tab 1), not Tab 2
+                    w1.write(_client_ws_frame(json.dumps({'type': 'utterance', 'text': 'Jump back 5 seconds'})))
+                    await w1.drain()
+                    got_tool_1 = False
+                    for _ in range(6):
+                        _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)
+                        ev = json.loads(raw.decode('utf-8'))
+                        if ev['type'] == 'tool_call':
+                            got_tool_1 = True
+                            w1.write(_client_ws_frame(json.dumps({'type': 'tool_result', 'id': ev['id'], 'ok': True, 'spoken': 'Back 5 seconds.'})))
+                            await w1.drain()
+                        elif ev['type'] == 'turn':
+                            break
+                    self.assertTrue(got_tool_1)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(svc._ws_read_frame(r2), timeout=0.15)
+
+                    # Stale epoch utterance does not invoke LLM
+                    before_llm = len(self.mock_llm.received)
+                    stale_epoch = server._get_epoch()
+                    server._bump_epoch()
+                    server._run_utterance_worker('Why did they say 食べてしまった?', stale_epoch)
+                    self.assertEqual(len(self.mock_llm.received), before_llm)
+
+                    # Non-owner utterance must be ignored (S15)
+                    before_non_owner = len(self.mock_llm.received)
+                    w2.write(_client_ws_frame(json.dumps({'type': 'utterance', 'text': 'Why did they say 食べてしまった?'})))
+                    await w2.drain()
+                    await asyncio.sleep(0.1)
+                    self.assertEqual(len(self.mock_llm.received), before_non_owner)
+
+                    # Queued event from old owner/epoch must not leak to new owner (S14)
+                    old_epoch = server._get_epoch()
+                    w2.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'start'})))
+                    await w2.drain()
+                    await asyncio.wait_for(svc._ws_read_frame(r2), timeout=2.0)  # listening for w2
+                    await server._send_to_owner_if_current({'type': 'turn', 'user': 'stale', 'assistant': 'stale'}, w1, old_epoch)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(svc._ws_read_frame(r2), timeout=0.15)
+
+                    # Cancelled / owner-switched turn never dispatches next tool to new owner
+                    cancel_ev = threading.Event()
+                    res_switched = server._dispatch_tool_to_browser('seek_relative', {'seconds': -5}, w1, old_epoch, cancel_ev)
+                    self.assertIsNone(res_switched)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(svc._ws_read_frame(r2), timeout=0.15)
+                finally:
+                    w1.close()
+                    w2.close()
+            finally:
+                await server.stop_async()
+
+        asyncio.run(scenario())
+
+    def test_dead_audio_capture_and_write_failure_owner_release(self):
+        events = []
+        eng = svc.LeanAudioEngine(
+            models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=2,
+            vad_threshold=0.65, noise_gate_db=-44.0, end_pause_ms=1100, barge_in_boost=2.0,
+            allow_barge_in=True, on_event=events.append, on_utterance=lambda t, ep: None,
+            on_barge_in=lambda: None, get_stt_prompt=lambda: '', get_epoch=lambda: 0,
+        )
+        eng._capture_error = 'pw-record exited'
+        eng._capture_failed.set()
+        self.assertFalse(eng.is_audio_available)
+        eng.set_listening(True)
+        self.assertTrue(eng.paused.is_set())
+        self.assertEqual(events[-1]['state'], 'error')
+        self.assertIn('pw-record exited', events[-1]['detail'])
+
+        async def check_write_release():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1', port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model='test-model', enable_audio=False,
+            )
+            class BrokenWriter:
+                def write(self, data): raise ConnectionResetError('broken pipe')
+                async def drain(self): pass
+            bw = BrokenWriter()
+            server._owner = bw
+            server._clients.add(bw)
+            epoch_before = server._get_epoch()
+            sent = await server._send_to_writer(bw, {'type': 'state', 'state': 'listening'})
+            self.assertFalse(sent)
+            self.assertIsNone(server._owner)
+            self.assertGreater(server._get_epoch(), epoch_before)
+
+        asyncio.run(check_write_release())
+
+        # S18: reset_history during a turn prevents stale history append
+        sess = svc.TutorSession(svc.OpenAICompatClient(f'http://127.0.0.1:{self.mock_llm.port}/v1', 'm'))
+        _, _, gen = sess._snapshot()
+        sess.reset_history()
+        sess._append_turn('old question', 'old answer', gen)
+        self.assertEqual(sess.history, [])
+
+        # S16: same-session barge-in wakes pending tool wait immediately
+        srv2 = svc.VoiceAgentServer(
+            host='127.0.0.1', port=0,
+            llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+            llm_model='test-model', enable_audio=False,
+        )
+        ev = threading.Event()
+        srv2._pending_tools['t1'] = (ev, {}, None)
+        srv2._interrupt_turn(invalidate_session=False)
+        self.assertTrue(ev.is_set())
+
+    def test_server_reinstall_preserves_voice_agent_config(self):
+        ext_id = 'abcdefghijklmnopabcdefghijklmnop'
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            srv_py = base / 'Server.py'
+            srv_py.write_text('# stub\n')
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--agent-no-audio', '--agent-port', '8899',
+                '--agent-llm-url', 'http://127.0.0.1:8080/v1',
+                '--extension-id', ext_id,
+                '--install-dir', str(base / 'native'),
+                '--state-dir', str(base / 'state'),
+                '--user-data-dir', str(base / 'browser'),
+            ], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--server', str(srv_py),
+                '--extension-id', ext_id,
+                '--install-dir', str(base / 'native'),
+                '--state-dir', str(base / 'state'),
+                '--user-data-dir', str(base / 'browser'),
+            ], check=True, stdout=subprocess.DEVNULL)
+            cfg = json.loads((base / 'native/config.json').read_text())
+            self.assertEqual(cfg['server_path'], str(srv_py.resolve()))
+            self.assertEqual(cfg['agent_port'], 8899)
+            self.assertEqual(cfg['agent_llm_url'], 'http://127.0.0.1:8080/v1')
+            self.assertTrue(cfg['agent_no_audio'])
+
+
+if __name__ == '__main__':
+    unittest.main()

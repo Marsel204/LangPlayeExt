@@ -1,0 +1,1890 @@
+#!/usr/bin/env python3
+"""Lean local live voice agent service for LinguaPlay.
+
+Designed for 8 GB no-GPU laptops as well as GPU workstations:
+  - Pure Python stdlib asyncio HTTP (/health) + RFC 6455 WebSocket (/ws) server
+    (no FastAPI, Gradio, FastRTC, or OpenAI SDK import overhead).
+  - Pluggable OpenAI-compatible SSE streaming LLM client (local CPU/GPU
+    llama-server or 9Router).
+  - Optional lazy-loaded PipeWire WebRTC AEC3 + direct Silero VAD ONNX +
+    faster-whisper (tiny.en default) + Piper CPU ONNX TTS (~240 MB RSS total).
+  - Grounded Japanese subtitle/JMdict/JLPT context injection + 0 ms playback
+    fast-path + extension-scoped tool calling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import collections
+import hashlib
+import http.client
+import json
+import os
+import queue
+import re
+import signal
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+SYSTEM_PROMPT = (
+    "You are LinguaPlay Sensei, a fast real-time Japanese voice tutor inside a video player. "
+    "Respond in 1 to 2 short spoken English sentences with no markdown, bullet points, asterisks, or emojis. "
+    "Start with a short first clause under 8 words so speech begins immediately. "
+    "Trust the grounded subtitle, kana reading, romaji, dictionary gloss, and grammar metadata provided in the context. "
+    "Only call a tool when the user explicitly asks to control the video or save/mark a word. "
+    "For meaning, grammar, nuance, or reading questions, answer directly without tools."
+)
+
+LINGUAPLAY_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "pause_video",
+            "description": "Pause the current video.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "play_video",
+            "description": "Resume playing the current video.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replay_current_line",
+            "description": "Replay the current subtitle line from its start.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "seek_relative",
+            "description": "Jump video backward or forward by a number of seconds (negative = back).",
+            "parameters": {
+                "type": "object",
+                "properties": {"seconds": {"type": "integer"}},
+                "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_playback_rate",
+            "description": "Change video playback speed (0.5 to 2.0, e.g. 0.75, 1.0, 1.25).",
+            "parameters": {
+                "type": "object",
+                "properties": {"rate": {"type": "number"}},
+                "required": ["rate"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_anki_card",
+            "description": "Save a Japanese word from the current subtitle to the user's Anki deck.",
+            "parameters": {
+                "type": "object",
+                "properties": {"word": {"type": "string"}},
+                "required": ["word"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mark_word_status",
+            "description": "Mark a Japanese word as learning or known.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "word": {"type": "string"},
+                    "status": {"type": "string", "enum": ["learning", "known"]},
+                },
+                "required": ["word", "status"],
+            },
+        },
+    },
+]
+
+ALLOWED_TOOL_NAMES = frozenset(t["function"]["name"] for t in LINGUAPLAY_TOOLS)
+
+_MARKDOWN_RE = re.compile(r"[`*_#~\[\]]+")
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_TOOL_XML_RE = re.compile(r"</?(?:tool_?call|function|parameter|think)[^>]*>", re.IGNORECASE)
+_NOISE_WORDS = frozenset({"oh", "uh", "um", "ah", "hm", "hmm", "mm", "mhm", "eh", "er", "huh"})
+_STOP_PHRASES = frozenset({
+    "stop", "stop talking", "shut up", "be quiet", "quiet",
+    "silence", "cancel", "never mind", "nevermind", "hold on", "wait",
+})
+_SPOKEN_NUMBERS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "fifteen": 15,
+    "twenty": 20, "thirty": 30, "forty": 40, "forty five": 45, "sixty": 60,
+}
+
+PIPEWIRE_AEC_CONF = """context.properties = {
+  log.level = 1
+}
+context.spa-libs = {
+  audio.convert.* = audioconvert/libspa-audioconvert
+  support.*       = support/libspa-support
+}
+context.modules = [
+  { name = libpipewire-module-rt
+    args = { rt.prio = 88 }
+    flags = [ ifexists nofail ]
+  }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-echo-cancel
+    args = {
+      library.name   = aec/libspa-aec-webrtc
+      node.latency   = 512/16000
+      audio.rate     = 16000
+      audio.channels = 1
+      aec.args = {
+        webrtc.gain_control       = true
+        webrtc.extended_filter    = true
+        webrtc.noise_suppression  = true
+        webrtc.voice_detection    = false
+        webrtc.experimental_agc   = true
+        webrtc.high_pass_filter   = true
+      }
+      source.props = {
+        node.name        = "linguaplay_aec_source"
+        node.description = "LinguaPlay Live Mic (WebRTC AEC)"
+        media.class      = Audio/Source
+      }
+      sink.props = {
+        node.name        = "linguaplay_aec_sink"
+        node.description = "LinguaPlay Live Playback (WebRTC AEC Ref)"
+        media.class      = Audio/Sink
+      }
+    }
+  }
+]
+"""
+
+
+def clean_for_speech(text: str) -> str:
+    text = _THINK_RE.sub("", text)
+    text = _TOOL_XML_RE.sub("", text)
+    text = _MARKDOWN_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def is_noise_hallucination(text: str) -> bool:
+    cleaned = re.sub(r"[^a-zA-Z0-9\u3040-\u30ff\u4e00-\u9fff\s]", "", text).strip().lower()
+    if not cleaned:
+        return True
+    words = cleaned.split()
+    return len(words) == 1 and words[0] in _NOISE_WORDS
+
+
+def is_stop_command(text: str) -> bool:
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", "", text).strip().lower()
+    return cleaned in _STOP_PHRASES
+
+
+def extract_ready_clauses(buffer: str, min_comma_words: int = 5) -> tuple[list[str], str]:
+    ready: list[str] = []
+    remaining = buffer
+    while remaining:
+        match = None
+        for m in re.finditer(r"([.?!,;:。？！])", remaining):
+            punct = m.group(1)
+            idx = m.end()
+            if punct in ".," and idx < len(remaining) and remaining[idx].isdigit():
+                continue
+            if punct == "." and idx < len(remaining) and remaining[idx] == ".":
+                continue
+            candidate = remaining[:idx].strip()
+            words = candidate.split()
+            if punct in ".?!。？！":
+                if len(words) >= 1:
+                    match = (candidate, remaining[idx:])
+                    break
+            elif len(words) >= min_comma_words:
+                match = (candidate, remaining[idx:])
+                break
+        if match is None:
+            break
+        clause, remaining = match
+        cleaned = clean_for_speech(clause)
+        if cleaned:
+            ready.append(cleaned)
+        remaining = remaining.lstrip()
+    return ready, remaining
+
+
+def clamp_str(value: Any, max_len: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value).strip()[:max_len]
+
+
+def normalize_context(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    grammar_in = raw.get("grammarMatches")
+    grammar: list[dict[str, str]] = []
+    if isinstance(grammar_in, list):
+        for item in grammar_in[:4]:
+            if not isinstance(item, dict):
+                continue
+            pat = clamp_str(item.get("pattern"), 64)
+            if not pat:
+                continue
+            grammar.append({
+                "level": clamp_str(item.get("level"), 12),
+                "pattern": pat,
+                "meaning": clamp_str(item.get("meaning"), 120),
+            })
+    rate = raw.get("playbackRate")
+    try:
+        rate_f = float(rate) if rate is not None else 1.0
+    except (TypeError, ValueError):
+        rate_f = 1.0
+    rate_f = max(0.25, min(4.0, round(rate_f, 2)))
+    return {
+        "videoTitle": clamp_str(raw.get("videoTitle"), 160),
+        "sentence": clamp_str(raw.get("sentence"), 320),
+        "sentenceRomaji": clamp_str(raw.get("sentenceRomaji"), 360),
+        "sentenceEn": clamp_str(raw.get("sentenceEn"), 240),
+        "previousLine": clamp_str(raw.get("previousLine"), 200),
+        "nextLine": clamp_str(raw.get("nextLine"), 200),
+        "activeWord": clamp_str(raw.get("activeWord"), 64),
+        "furigana": clamp_str(raw.get("furigana"), 64),
+        "romaji": clamp_str(raw.get("romaji"), 96),
+        "meaning": clamp_str(raw.get("meaning"), 160),
+        "grammarMatches": grammar,
+        "playbackRate": rate_f,
+    }
+
+
+def build_grounded_context(ctx: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if ctx.get("sentence"):
+        line = f'Line: "{ctx["sentence"]}"'
+        if ctx.get("sentenceRomaji"):
+            line += f' ({ctx["sentenceRomaji"]})'
+        parts.append(line)
+    if ctx.get("sentenceEn"):
+        parts.append(f'Translation: "{ctx["sentenceEn"]}"')
+    if ctx.get("previousLine"):
+        parts.append(f'Prev: "{ctx["previousLine"]}"')
+    if ctx.get("nextLine"):
+        parts.append(f'Next: "{ctx["nextLine"]}"')
+    if ctx.get("activeWord"):
+        w = ctx["activeWord"]
+        readings = [x for x in (ctx.get("furigana"), ctx.get("romaji")) if x]
+        if readings:
+            w += f" [{' / '.join(readings)}]"
+        if ctx.get("meaning"):
+            w += f" = {ctx['meaning']}"
+        parts.append(f"Word: {w}")
+    if ctx.get("grammarMatches"):
+        gtxt = "; ".join(
+            f"{g['level']} {g['pattern']} ({g['meaning']})" if g.get("meaning") else f"{g['level']} {g['pattern']}"
+            for g in ctx["grammarMatches"]
+        )
+        parts.append(f"Grammar: {gtxt}")
+    return "\n".join(parts)
+
+
+def build_stt_prompt(ctx: dict[str, Any]) -> str:
+    hints: list[str] = ["LinguaPlay", "Sensei", "Anki", "furigana", "romaji"]
+    for key in ("romaji", "sentenceRomaji"):
+        val = ctx.get(key) or ""
+        if val:
+            hints.append(val)
+    return ", ".join(hints)[:220]
+
+
+def _parse_seconds(token: str) -> int | None:
+    token = token.strip().lower()
+    if token.isdigit():
+        return max(1, min(60, int(token)))
+    if token in _SPOKEN_NUMBERS:
+        return _SPOKEN_NUMBERS[token]
+    return None
+
+
+def match_fast_command(user_text: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """0 ms deterministic fast-path for unambiguous playback and active-word commands."""
+    raw = user_text.strip()
+    norm = re.sub(r"[?!.,。？！]+$", "", raw).strip().lower()
+    norm = re.sub(r"^(?:please|hey sensei|sensei|okay|ok)\s+", "", norm)
+    norm = re.sub(r"\s+(?:please|for me)$", "", norm).strip()
+    if not norm:
+        return None
+
+    if norm in {"pause", "pause video", "pause the video", "pause it"}:
+        return {"name": "pause_video", "arguments": {}, "spoken": "Paused."}
+
+    if norm in {"play", "resume", "continue", "unpause", "play video", "play the video", "resume video", "resume the video"}:
+        return {"name": "play_video", "arguments": {}, "spoken": "Playing."}
+
+    if norm in {
+        "replay", "repeat", "replay line", "repeat line", "replay that",
+        "repeat that", "replay that line", "repeat that line",
+        "replay the line", "repeat the line", "replay current line",
+        "say that again",
+    }:
+        return {"name": "replay_current_line", "arguments": {}, "spoken": "Replaying."}
+
+    m_seek = re.fullmatch(
+        r"(?:(?:jump|go|skip|seek)\s+)?(back|backward|rewind|forward|ahead)\s+([a-z0-9]+(?:\s+five)?)(?:\s*(?:s|sec|secs|second|seconds))?",
+        norm,
+    )
+    if m_seek:
+        direction = m_seek.group(1)
+        secs = _parse_seconds(m_seek.group(2))
+        if secs is not None:
+            delta = -secs if direction in {"back", "backward", "rewind"} else secs
+            label = f"Back {secs} seconds." if delta < 0 else f"Forward {secs} seconds."
+            return {"name": "seek_relative", "arguments": {"seconds": delta}, "spoken": label}
+
+    if norm in {"normal speed", "reset speed", "default speed", "speed normal"}:
+        return {"name": "set_playback_rate", "arguments": {"rate": 1.0}, "spoken": "Normal speed."}
+
+    if norm in {"slower", "slow down", "play slower"}:
+        cur = float(ctx.get("playbackRate") or 1.0)
+        nxt = max(0.5, round(cur - 0.15, 2))
+        return {"name": "set_playback_rate", "arguments": {"rate": nxt}, "spoken": f"Speed {nxt}."}
+
+    if norm in {"faster", "speed up", "play faster"}:
+        cur = float(ctx.get("playbackRate") or 1.0)
+        nxt = min(2.0, round(cur + 0.15, 2))
+        return {"name": "set_playback_rate", "arguments": {"rate": nxt}, "spoken": f"Speed {nxt}."}
+
+    m_rate = re.fullmatch(
+        r"(?:set\s+(?:video\s+)?speed(?:\s+to)?|slow(?:\s+the\s+video)?\s+down\s+to|speed(?:\s+to)?|playback\s+rate)\s+(\d+(?:\.\d+)?)\s*(?:x|%|percent)?",
+        norm,
+    )
+    if m_rate:
+        val = float(m_rate.group(1))
+        if val > 10:
+            val = val / 100.0
+        rate = max(0.5, min(2.0, round(val, 2)))
+        return {"name": "set_playback_rate", "arguments": {"rate": rate}, "spoken": f"Speed {rate}."}
+
+    if norm in {"save card", "save this word", "add to anki", "save to anki", "add this word to anki", "add card"}:
+        word = ctx.get("activeWord") or ""
+        if word:
+            return {"name": "save_anki_card", "arguments": {"word": word}, "spoken": f"Saved {word}."}
+
+    return None
+
+
+def validate_tool_call(name: str, raw_args: str | dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if name not in ALLOWED_TOOL_NAMES:
+        return None
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            return None
+    elif isinstance(raw_args, dict):
+        parsed = raw_args
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    if name in {"pause_video", "play_video", "replay_current_line"}:
+        return name, {}
+    if name == "seek_relative":
+        sec = parsed.get("seconds")
+        if isinstance(sec, bool) or not isinstance(sec, (int, float)):
+            return None
+        return name, {"seconds": max(-60, min(60, int(round(sec))))}
+    if name == "set_playback_rate":
+        rate = parsed.get("rate")
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            return None
+        val = float(rate)
+        if val > 10:
+            val = val / 100.0
+        return name, {"rate": max(0.5, min(2.0, round(val, 2)))}
+    if name == "save_anki_card":
+        word = clamp_str(parsed.get("word"), 64)
+        if not word:
+            return None
+        return name, {"word": word}
+    if name == "mark_word_status":
+        word = clamp_str(parsed.get("word"), 64)
+        status = parsed.get("status")
+        if not word or status not in {"learning", "known"}:
+            return None
+        return name, {"word": word, "status": status}
+    return None
+
+
+def default_spoken_for_tool(name: str, args: dict[str, Any]) -> str:
+    if name == "pause_video":
+        return "Paused."
+    if name == "play_video":
+        return "Playing."
+    if name == "replay_current_line":
+        return "Replaying."
+    if name == "seek_relative":
+        sec = args.get("seconds", 0)
+        return f"Back {abs(sec)} seconds." if sec < 0 else f"Forward {sec} seconds."
+    if name == "set_playback_rate":
+        return f"Speed set to {args.get('rate', 1.0)}."
+    if name == "save_anki_card":
+        return f"Saved {args.get('word', 'that word')}."
+    if name == "mark_word_status":
+        return f"Marked {args.get('word', 'that word')} as {args.get('status', 'learning')}."
+    return "Done."
+
+
+def is_allowed_origin(origin: str | None, extra_allowed: set[str] | None = None) -> bool:
+    if not origin:
+        return True
+    if extra_allowed and origin in extra_allowed:
+        return True
+    if origin.startswith("chrome-extension://") and re.fullmatch(r"chrome-extension://[a-p]{32}/?", origin):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        return parsed.scheme in {"http", "https"} and parsed.hostname in {"127.0.0.1", "localhost"}
+    except ValueError:
+        return False
+
+
+class OpenAICompatClient:
+    """Zero-dependency stdlib OpenAI-compatible SSE streaming client."""
+
+    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 25.0):
+        parsed = urllib.parse.urlparse(base_url.rstrip("/"))
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"Invalid LLM base URL: {base_url}")
+        self.base_url = base_url.rstrip("/")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        if not base_path.endswith("/chat/completions"):
+            base_path = (base_path or "/v1") + "/chat/completions"
+        self.path = base_path
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        self.is_loopback = self.host in {"127.0.0.1", "localhost"}
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 120,
+        temperature: float = 0.3,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+        if self.is_loopback:
+            payload["cache_prompt"] = True
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "close",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        if self.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout, context=ssl.create_default_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+        try:
+            conn.request("POST", self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                err_body = resp.read(2048).decode("utf-8", errors="replace")
+                raise RuntimeError(f"LLM HTTP {resp.status}: {err_body[:240]}")
+
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                yield chunk
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+@dataclass
+class TurnOutcome:
+    user: str
+    assistant: str
+    tool_calls: list[dict[str, Any]]
+    ttfa_ms: float
+
+
+class TutorSession:
+    """Manages conversation history, grounded context, fast-path, and streaming turns."""
+
+    def __init__(
+        self,
+        llm: OpenAICompatClient,
+        max_turns: int = 8,
+    ):
+        self.llm = llm
+        self.max_turns = max_turns
+        self.context: dict[str, Any] = {}
+        self.history: list[dict[str, Any]] = []
+        self._history_gen = 0
+        self._lock = threading.Lock()
+
+    def update_context(self, raw: dict[str, Any]) -> dict[str, Any]:
+        norm = normalize_context(raw)
+        with self._lock:
+            self.context = norm
+        return norm
+
+    def reset_history(self) -> None:
+        with self._lock:
+            self.history = []
+            self._history_gen += 1
+
+    def _snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+        with self._lock:
+            return dict(self.context), list(self.history), self._history_gen
+
+    def _append_turn(self, user_text: str, assistant_text: str, expected_gen: int) -> None:
+        with self._lock:
+            if expected_gen != self._history_gen:
+                return
+            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "assistant", "content": assistant_text})
+            max_msgs = self.max_turns * 2
+            if len(self.history) > max_msgs:
+                self.history = self.history[-max_msgs:]
+
+    def run_turn(
+        self,
+        user_text: str,
+        on_clause: Callable[[str], None] | None = None,
+        on_tool_call: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> TurnOutcome:
+        t0 = time.perf_counter()
+        first_clause_ts: float | None = None
+        ctx, history, hist_gen = self._snapshot()
+
+        fast = match_fast_command(user_text, ctx)
+        if fast is not None:
+            tool_res = on_tool_call(fast["name"], fast["arguments"]) if on_tool_call else {"ok": True}
+            if not isinstance(tool_res, dict) or not tool_res.get("ok"):
+                spoken = (
+                    clean_for_speech(str(tool_res.get("spoken")))
+                    if isinstance(tool_res, dict) and tool_res.get("spoken")
+                    else "Sorry, the video player did not respond."
+                )
+            else:
+                spoken = clean_for_speech(str(tool_res.get("spoken"))) if tool_res.get("spoken") else fast["spoken"]
+            if on_clause and spoken and not (cancel_event and cancel_event.is_set()):
+                first_clause_ts = time.perf_counter()
+                on_clause(spoken)
+            return TurnOutcome(
+                user=user_text,
+                assistant=spoken,
+                tool_calls=[{"name": fast["name"], "arguments": fast["arguments"]}],
+                ttfa_ms=round(((first_clause_ts or time.perf_counter()) - t0) * 1000.0, 1),
+            )
+
+        grounded = build_grounded_context(ctx)
+        user_content = f"[{grounded}]\n{user_text}" if grounded else user_text
+        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": user_content})
+
+        buf = ""
+        parts: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+
+        for chunk in self.llm.stream_chat(messages, tools=LINGUAPLAY_TOOLS, cancel_event=cancel_event):
+            if cancel_event and cancel_event.is_set():
+                break
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            tcs = delta.get("tool_calls")
+            if tcs:
+                for tc in tcs:
+                    idx = tc.get("index", 0)
+                    entry = tc_acc.setdefault(idx, {"name": "", "arguments": ""})
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["arguments"] += str(fn["arguments"])
+                continue
+
+            token = delta.get("content")
+            if not token:
+                continue
+            parts.append(token)
+            buf += token
+            ready, buf = extract_ready_clauses(buf, min_comma_words=5)
+            for clause in ready:
+                if first_clause_ts is None:
+                    first_clause_ts = time.perf_counter()
+                if on_clause:
+                    on_clause(clause)
+
+        if cancel_event and cancel_event.is_set():
+            return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
+
+        executed_tools: list[dict[str, Any]] = []
+        if tc_acc:
+            spoken_parts: list[str] = []
+            for k in sorted(tc_acc):
+                if cancel_event and cancel_event.is_set():
+                    break
+                raw_tc = tc_acc[k]
+                validated = validate_tool_call(raw_tc["name"], raw_tc["arguments"])
+                if not validated:
+                    continue
+                tname, targs = validated
+                executed_tools.append({"name": tname, "arguments": targs})
+                tool_res = on_tool_call(tname, targs) if on_tool_call else {"ok": True}
+                if cancel_event and cancel_event.is_set():
+                    break
+                if not isinstance(tool_res, dict) or not tool_res.get("ok"):
+                    fail_msg = (
+                        clean_for_speech(str(tool_res.get("spoken")))
+                        if isinstance(tool_res, dict) and tool_res.get("spoken")
+                        else "Sorry, I could not complete that action."
+                    )
+                    spoken_parts.append(fail_msg)
+                elif tool_res.get("spoken"):
+                    spoken_parts.append(clean_for_speech(str(tool_res["spoken"])))
+                else:
+                    spoken_parts.append(default_spoken_for_tool(tname, targs))
+            if cancel_event and cancel_event.is_set():
+                return TurnOutcome(user=user_text, assistant="", tool_calls=[], ttfa_ms=0.0)
+            assistant_text = clean_for_speech(" ".join(spoken_parts)) or "Done."
+            if first_clause_ts is None:
+                first_clause_ts = time.perf_counter()
+            if on_clause:
+                on_clause(assistant_text)
+        else:
+            tail = clean_for_speech(buf)
+            if tail:
+                if first_clause_ts is None:
+                    first_clause_ts = time.perf_counter()
+                if on_clause:
+                    on_clause(tail)
+            assistant_text = clean_for_speech("".join(parts))
+
+        if assistant_text and not (cancel_event and cancel_event.is_set()):
+            self._append_turn(user_text, assistant_text, hist_gen)
+
+        ttfa = round(((first_clause_ts or time.perf_counter()) - t0) * 1000.0, 1)
+        return TurnOutcome(user=user_text, assistant=assistant_text, tool_calls=executed_tools, ttfa_ms=ttfa)
+
+
+# ---------------------------------------------------------------------------
+# Lazy-loaded Lean PipeWire + Direct ONNX Audio Engine (zero Gradio/FastRTC)
+# ---------------------------------------------------------------------------
+
+def _find_silero_onnx(models_dir: Path | None) -> Path:
+    candidates: list[Path] = []
+    if models_dir:
+        candidates.extend([
+            models_dir / "silero_vad.onnx",
+            models_dir / "vad" / "silero_vad.onnx",
+        ])
+    for p in candidates:
+        if p.is_file():
+            return p
+    for sp in sys.path:
+        root = Path(sp)
+        if not root.is_dir():
+            continue
+        for hit in root.glob("**/silero_vad*.onnx"):
+            if hit.is_file():
+                return hit
+    raise FileNotFoundError("silero_vad.onnx not found in models dir or site-packages")
+
+
+def _find_piper_onnx(explicit: str | None, models_dir: Path | None) -> Path:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"Piper model not found: {p}")
+    search_dirs = [d for d in (models_dir, Path.home() / "voice-agent-bench/models", Path.home() / ".local/share/linguaplay/agent/models") if d]
+    for base in search_dirs:
+        candidate = base / "piper" / "en_US-lessac-medium.onnx"
+        if candidate.is_file():
+            return candidate
+        for hit in base.glob("piper/*.onnx"):
+            if hit.is_file():
+                return hit
+    raise FileNotFoundError("Piper ONNX voice model not found; pass --piper-model or --models-dir")
+
+
+class SileroVADRunner:
+    """Adapter supporting Silero VAD v4 (input/sr/h/c), v5 (input/state/sr), and v6 (576-sample input/h/c)."""
+
+    def __init__(self, session: Any, np_mod: Any):
+        self.session = session
+        self.np = np_mod
+        inputs = {i.name: i.shape for i in session.get_inputs()}
+        if "state" in inputs:
+            self.schema = "v5"
+            self.context_len = 64
+        elif "sr" in inputs and "h" in inputs and "c" in inputs:
+            self.schema = "v4"
+            self.context_len = 0
+        elif "input" in inputs and "h" in inputs and "c" in inputs:
+            self.schema = "v6"
+            in_shape = inputs["input"]
+            width = in_shape[-1] if isinstance(in_shape, list) and len(in_shape) >= 2 and isinstance(in_shape[-1], int) else 576
+            self.context_len = max(0, width - 512)
+            h_shape = inputs["h"]
+            self._h_shape = tuple(d if isinstance(d, int) and d > 0 else 1 for d in h_shape)
+        else:
+            raise ValueError(f"Unsupported Silero VAD ONNX input signature: {sorted(inputs)}")
+        self._sr = np_mod.array(16000, dtype=np_mod.int64)
+        self.reset()
+        # Validate model signature with a real 32 ms dummy frame before reporting ready
+        self.step(np_mod.zeros(512, dtype=np_mod.float32))
+        self.reset()
+
+    def reset(self) -> None:
+        np = self.np
+        self._ctx = np.zeros(self.context_len, dtype=np.float32) if self.context_len else None
+        if self.schema == "v5":
+            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        elif self.schema == "v4":
+            self._h = np.zeros((2, 1, 64), dtype=np.float32)
+            self._c = np.zeros((2, 1, 64), dtype=np.float32)
+        else:
+            self._h = np.zeros(self._h_shape, dtype=np.float32)
+            self._c = np.zeros(self._h_shape, dtype=np.float32)
+
+    def step(self, frame_f32: Any) -> float:
+        np = self.np
+        if self.context_len:
+            window = np.concatenate((self._ctx, frame_f32)).reshape(1, -1)
+            self._ctx = frame_f32[-self.context_len:].copy()
+        else:
+            window = frame_f32.reshape(1, -1)
+        if self.schema == "v5":
+            out, self._state = self.session.run(None, {"input": window, "state": self._state, "sr": self._sr})
+        elif self.schema == "v4":
+            out, self._h, self._c = self.session.run(None, {"input": window, "sr": self._sr, "h": self._h, "c": self._c})
+        else:
+            out, self._h, self._c = self.session.run(None, {"input": window, "h": self._h, "c": self._c})
+        return float(np.asarray(out).reshape(-1)[0])
+
+
+class LeanAudioEngine:
+    """Direct ONNX Silero VAD + Piper TTS + faster-whisper + PipeWire AEC3."""
+
+    def __init__(
+        self,
+        *,
+        models_dir: Path | None,
+        piper_model: str | None,
+        stt_model: str,
+        cpu_threads: int,
+        vad_threshold: float,
+        noise_gate_db: float,
+        end_pause_ms: int,
+        barge_in_boost: float,
+        allow_barge_in: bool,
+        on_event: Callable[..., None],
+        on_utterance: Callable[[str, int], None],
+        on_barge_in: Callable[[], None],
+        get_stt_prompt: Callable[[], str],
+        get_epoch: Callable[[], int],
+    ):
+        self.models_dir = models_dir
+        self.piper_model = piper_model
+        self.stt_model = stt_model
+        self.cpu_threads = cpu_threads
+        self.vad_threshold = vad_threshold
+        self.noise_gate_db = noise_gate_db
+        self.end_pause_ms = float(end_pause_ms)
+        self.barge_in_boost = barge_in_boost
+        self.allow_barge_in = allow_barge_in
+        self.on_event = on_event
+        self.on_utterance = on_utterance
+        self.on_barge_in = on_barge_in
+        self.get_stt_prompt = get_stt_prompt
+        self.get_epoch = get_epoch
+
+        self.running = threading.Event()
+        self.paused = threading.Event()
+        self.paused.set()  # Stay paused until an extension client activates listening
+        self._speak_lock = threading.Lock()
+        self._play_proc: subprocess.Popen[bytes] | None = None
+        self._speaking = threading.Event()
+        self._last_stop_ts = 0.0
+
+        self._aec_proc: subprocess.Popen[Any] | None = None
+        self._aec_conf_path: Path | None = None
+        self._aec_ready = False
+        self._rec_proc: subprocess.Popen[bytes] | None = None
+        self._utterance_q: queue.Queue[Any] = queue.Queue(maxsize=4)
+
+        self._tts: Any = None
+        self._tts_sr: int = 22050
+        self._stt: Any = None
+        self._vad: SileroVADRunner | None = None
+        self._np: Any = None
+        self._capture_t: threading.Thread | None = None
+        self._stt_t: threading.Thread | None = None
+        self._capture_ready = threading.Event()
+        self._capture_failed = threading.Event()
+        self._capture_error: str | None = None
+
+    @property
+    def is_audio_available(self) -> bool:
+        return self.running.is_set() and self._capture_ready.is_set() and not self._capture_failed.is_set()
+
+    def start(self) -> None:
+        os.environ.setdefault("ONNX_PROVIDER", "CPUExecutionProvider")
+        import numpy as np
+        import onnxruntime as ort
+        from faster_whisper import WhisperModel
+        from piper import PiperConfig, PiperVoice
+
+        self._np = np
+        self.on_event({"type": "state", "state": "starting", "detail": "Starting PipeWire AEC & models..."})
+        self._start_aec()
+
+        silero_path = _find_silero_onnx(self.models_dir)
+        vad_opts = ort.SessionOptions()
+        vad_opts.intra_op_num_threads = max(1, min(2, self.cpu_threads))
+        vad_opts.inter_op_num_threads = 1
+        vad_opts.enable_cpu_mem_arena = False
+        vad_sess = ort.InferenceSession(str(silero_path), sess_options=vad_opts, providers=["CPUExecutionProvider"])
+        self._vad = SileroVADRunner(vad_sess, np)
+
+        piper_path = _find_piper_onnx(self.piper_model, self.models_dir)
+        cfg = PiperConfig.from_dict(json.loads(Path(f"{piper_path}.json").read_text(encoding="utf-8")))
+        tts_opts = ort.SessionOptions()
+        tts_opts.intra_op_num_threads = self.cpu_threads
+        tts_opts.inter_op_num_threads = 1
+        tts_opts.enable_cpu_mem_arena = False
+        self._tts = PiperVoice(
+            config=cfg,
+            session=ort.InferenceSession(str(piper_path), sess_options=tts_opts, providers=["CPUExecutionProvider"]),
+        )
+        self._tts_sr = cfg.sample_rate
+        for _ in self._tts.synthesize("Ready."):
+            pass
+
+        self._stt = WhisperModel(
+            self.stt_model,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=self.cpu_threads,
+            num_workers=1,
+        )
+        lang = "en" if self.stt_model.endswith(".en") else None
+        list(self._stt.transcribe(np.zeros(8000, dtype=np.float32), language=lang or "en", beam_size=1)[0])
+
+        self.running.set()
+        self._capture_ready.clear()
+        self._capture_failed.clear()
+        self._capture_error = None
+        self._stt_t = threading.Thread(target=self._stt_loop, daemon=True)
+        self._capture_t = threading.Thread(target=self._capture_loop, daemon=True)
+        self._stt_t.start()
+        self._capture_t.start()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if self._capture_ready.is_set():
+                return
+            if self._capture_failed.is_set():
+                break
+            time.sleep(0.05)
+        err = self._capture_error or "Audio capture (pw-record) did not produce PCM frames"
+        self.shutdown()
+        raise RuntimeError(err)
+
+    def _start_aec(self) -> None:
+        try:
+            fd, path_str = tempfile.mkstemp(prefix="linguaplay-aec-", suffix=".conf")
+            os.close(fd)
+            conf = Path(path_str)
+            conf.write_text(PIPEWIRE_AEC_CONF, encoding="utf-8")
+            self._aec_conf_path = conf
+            self._aec_proc = subprocess.Popen(
+                ["pipewire", "-c", str(conf)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(25):
+                if self._aec_proc.poll() is not None:
+                    break
+                out = subprocess.run(["wpctl", "status"], capture_output=True, text=True, timeout=2.0, check=False).stdout
+                if "linguaplay_aec_source" in out and "linguaplay_aec_sink" in out:
+                    self._aec_ready = True
+                    return
+                time.sleep(0.1)
+        except Exception:
+            pass
+        self._stop_aec()
+
+    def _stop_aec(self) -> None:
+        self._aec_ready = False
+        if self._aec_proc is not None:
+            try:
+                self._aec_proc.terminate()
+                self._aec_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self._aec_proc.kill()
+                except Exception:
+                    pass
+            self._aec_proc = None
+        if self._aec_conf_path is not None:
+            try:
+                self._aec_conf_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._aec_conf_path = None
+
+    def drain_queued_utterances(self) -> None:
+        while not self._utterance_q.empty():
+            try:
+                self._utterance_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def set_listening(self, enabled: bool) -> None:
+        if enabled:
+            if not self.is_audio_available:
+                self.paused.set()
+                self.on_event({"type": "state", "state": "error", "detail": self._capture_error or "Audio capture unavailable"})
+                return
+            self.paused.clear()
+            self.on_event({"type": "state", "state": "listening", "detail": "Listening..."})
+        else:
+            self.paused.set()
+            self.drain_queued_utterances()
+            self.stop_speaking()
+            self.on_event({"type": "state", "state": "paused", "detail": "Mic muted"})
+
+    def begin_speaking(self) -> None:
+        cmd = [
+            "pw-play", "--raw", "--rate", str(self._tts_sr),
+            "--channels", "1", "--format", "s16", "--latency", "20ms",
+        ]
+        if self._aec_ready:
+            cmd += ["--target", "linguaplay_aec_sink"]
+        cmd.append("-")
+        with self._speak_lock:
+            self._kill_play_locked()
+            self._play_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._speaking.set()
+
+    def speak_clause(self, text: str, cancel_event: threading.Event | None = None) -> None:
+        if (cancel_event is not None and cancel_event.is_set()) or self._tts is None:
+            return
+        cleaned = clean_for_speech(text)
+        if not cleaned:
+            return
+        if not self._speaking.is_set():
+            self.begin_speaking()
+            self.on_event({"type": "state", "state": "speaking", "detail": "Speaking..."})
+        for chunk in self._tts.synthesize(cleaned):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            with self._speak_lock:
+                proc = self._play_proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                return
+            try:
+                proc.stdin.write(self._np.asarray(chunk.audio_int16_array, dtype=self._np.int16).tobytes())
+                proc.stdin.flush()
+            except OSError:
+                return
+
+    def finish_speaking(self, cancel_event: threading.Event | None = None) -> None:
+        with self._speak_lock:
+            proc = self._play_proc
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            while proc.poll() is None and not (cancel_event is not None and cancel_event.is_set()):
+                time.sleep(0.02)
+        with self._speak_lock:
+            if self._play_proc is proc:
+                self._kill_play_locked()
+            self._speaking.clear()
+            self._last_stop_ts = time.perf_counter()
+
+    def stop_speaking(self) -> None:
+        with self._speak_lock:
+            self._kill_play_locked()
+            self._speaking.clear()
+            self._last_stop_ts = time.perf_counter()
+
+    def _kill_play_locked(self) -> None:
+        if self._play_proc is not None:
+            try:
+                if self._play_proc.stdin:
+                    self._play_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self._play_proc.terminate()
+                self._play_proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    self._play_proc.kill()
+                except Exception:
+                    pass
+            self._play_proc = None
+
+    def _stt_loop(self) -> None:
+        np = self._np
+        lang = "en" if self.stt_model.endswith(".en") else None
+        while self.running.is_set():
+            item = self._utterance_q.get()
+            if item is None:
+                break
+            epoch, pcm = item
+            if self.paused.is_set() or epoch != self.get_epoch():
+                continue
+            self.on_event({"type": "state", "state": "thinking", "detail": "Transcribing..."}, expected_epoch=epoch)
+            arr = pcm.astype(np.float32) / 32768.0
+            prompt = self.get_stt_prompt() or None
+            segs, _ = self._stt.transcribe(
+                arr,
+                language=lang,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                without_timestamps=True,
+                initial_prompt=prompt,
+            )
+            text = " ".join(s.text.strip() for s in segs).strip()
+            if self.paused.is_set() or epoch != self.get_epoch():
+                continue
+            if not text or is_noise_hallucination(text):
+                if not self.paused.is_set():
+                    self.on_event({"type": "state", "state": "listening", "detail": "Listening..."}, expected_epoch=epoch)
+                continue
+            if is_stop_command(text):
+                self.on_barge_in()
+                if not self.paused.is_set():
+                    self.on_event({"type": "state", "state": "listening", "detail": "Listening..."}, expected_epoch=epoch)
+                continue
+            self.on_utterance(text, epoch)
+
+    def _capture_loop(self) -> None:
+        np = self._np
+        assert self._vad is not None
+        frame_samples = 512
+        frame_bytes = frame_samples * 2
+        frame_ms = 32.0
+        min_rms = 10.0 ** (self.noise_gate_db / 20.0)
+        noise_floor = min_rms * 0.5
+
+        cmd = ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
+        if self._aec_ready:
+            cmd += ["--target", "linguaplay_aec_source"]
+        cmd.append("-")
+
+        try:
+            self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            self._capture_error = f"Could not start pw-record: {exc}"
+            self._capture_failed.set()
+            self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
+            return
+        assert self._rec_proc.stdout is not None
+
+        pre_roll: collections.deque[Any] = collections.deque(maxlen=12)
+        in_speech = False
+        last_epoch = self.get_epoch()
+        speech_epoch = last_epoch
+        speech_frames: list[Any] = []
+        consec_speech = 0
+        silence_ms = 0.0
+        last_level_ts = 0.0
+        peak_rms = 0.0
+
+        start_prob = self.vad_threshold
+        keep_prob = min(0.32, start_prob * 0.50)
+        barge_prob = max(0.75, start_prob + 0.10)
+
+        while self.running.is_set():
+            epoch_before_read = self.get_epoch()
+            raw = self._rec_proc.stdout.read(frame_bytes)
+            if not raw or len(raw) < frame_bytes:
+                if self.running.is_set():
+                    self._capture_error = "Audio capture stream ended unexpectedly"
+                    self._capture_ready.clear()
+                    self._capture_failed.set()
+                    self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
+                break
+            if not self._capture_ready.is_set():
+                self._capture_ready.set()
+            cur_epoch = self.get_epoch()
+            if cur_epoch != last_epoch or cur_epoch != epoch_before_read:
+                last_epoch = cur_epoch
+                pre_roll.clear()
+                in_speech = False
+                speech_frames.clear()
+                consec_speech = 0
+                silence_ms = 0.0
+                self._vad.reset()
+                continue
+            if self.paused.is_set():
+                pre_roll.clear()
+                in_speech = False
+                speech_frames.clear()
+                consec_speech = 0
+                silence_ms = 0.0
+                self._vad.reset()
+                continue
+
+            frame = np.frombuffer(raw, dtype=np.int16).copy()
+            f32 = frame.astype(np.float32) / 32768.0
+            rms = float(np.sqrt(np.mean(f32 * f32)))
+            speaking_now = self._speaking.is_set()
+            in_echo_tail = (time.perf_counter() - self._last_stop_ts) < 0.25
+            strict_guard = (speaking_now or in_echo_tail) and not in_speech
+
+            prob = self._vad.step(f32)
+            if not (speaking_now or in_speech) and prob < 0.20:
+                noise_floor = 0.96 * noise_floor + 0.04 * min(rms, 0.05)
+
+            peak_rms = max(peak_rms, rms)
+            now = time.perf_counter()
+            if now - last_level_ts >= 0.12:
+                last_level_ts = now
+                db = 20.0 * np.log10(max(peak_rms, 1e-5))
+                norm = max(0.0, min(1.0, (db + 55.0) / 48.0))
+                peak_rms = 0.0
+                self.on_event({"type": "level", "level": round(norm, 3)})
+
+            if speaking_now and not self.allow_barge_in:
+                pre_roll.clear()
+                consec_speech = 0
+                continue
+
+            if not in_speech:
+                pre_roll.append(frame)
+                boost = self.barge_in_boost if strict_guard else 1.0
+                gate = max(min_rms, noise_floor * 2.0) * boost
+                need_prob = barge_prob if strict_guard else start_prob
+                need_frames = 9 if strict_guard else 6
+                if prob >= need_prob and rms >= gate:
+                    consec_speech += 1
+                    if consec_speech >= need_frames:
+                        if self.get_epoch() != epoch_before_read:
+                            pre_roll.clear()
+                            consec_speech = 0
+                            self._vad.reset()
+                            continue
+                        if speaking_now and self.allow_barge_in:
+                            self.on_barge_in()
+                        in_speech = True
+                        speech_epoch = epoch_before_read
+                        silence_ms = 0.0
+                        consec_speech = 0
+                        speech_frames = list(pre_roll)
+                        pre_roll.clear()
+                        self.on_event({"type": "state", "state": "hearing", "detail": "Listening to you..."}, expected_epoch=speech_epoch)
+                else:
+                    consec_speech = 0
+            else:
+                if self.get_epoch() != speech_epoch:
+                    in_speech = False
+                    speech_frames = []
+                    silence_ms = 0.0
+                    consec_speech = 0
+                    self._vad.reset()
+                    continue
+                speech_frames.append(frame)
+                keep_gate = max(min_rms, noise_floor * 2.0) * 0.65
+                if prob >= keep_prob and rms >= keep_gate:
+                    silence_ms = 0.0
+                else:
+                    silence_ms += frame_ms
+                if silence_ms >= self.end_pause_ms or len(speech_frames) * frame_ms >= 25000.0:
+                    trim = max(0, int((silence_ms - 160.0) / frame_ms))
+                    if trim > 0 and len(speech_frames) > trim + 8:
+                        speech_frames = speech_frames[:-trim]
+                    full_audio = np.concatenate(speech_frames)
+                    in_speech = False
+                    speech_frames = []
+                    silence_ms = 0.0
+                    consec_speech = 0
+                    self._vad.reset()
+                    self.drain_queued_utterances()
+                    self._utterance_q.put((speech_epoch, full_audio))
+
+    def shutdown(self) -> None:
+        self.running.clear()
+        self.stop_speaking()
+        if self._rec_proc is not None:
+            try:
+                self._rec_proc.terminate()
+                self._rec_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self._rec_proc.kill()
+                except Exception:
+                    pass
+            self._rec_proc = None
+        self._stop_aec()
+        try:
+            self._utterance_q.put_nowait(None)
+        except queue.Full:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib RFC 6455 WebSocket + HTTP (/health) Asyncio Server
+# ---------------------------------------------------------------------------
+
+def _ws_encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
+
+
+async def _ws_read_frame(reader: asyncio.StreamReader, max_bytes: int = 262144) -> tuple[int, bytes] | None:
+    try:
+        head = await reader.readexactly(2)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        return None
+    b1, b2 = head[0], head[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    if length > max_bytes:
+        raise ValueError("WebSocket frame exceeds size limit")
+    mask = await reader.readexactly(4) if masked else b""
+    data = await reader.readexactly(length) if length else b""
+    if masked and data:
+        data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    return opcode, data
+
+
+class VoiceAgentServer:
+    """Hosts HTTP /health and WebSocket /ws for LinguaPlay extensions."""
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        llm_url: str = "http://127.0.0.1:8080/v1",
+        llm_model: str = "local-llm",
+        llm_key: str = "",
+        enable_audio: bool = True,
+        models_dir: Path | None = None,
+        piper_model: str | None = None,
+        stt_model: str = "tiny.en",
+        cpu_threads: int = 4,
+        vad_threshold: float = 0.65,
+        noise_gate_db: float = -44.0,
+        end_pause_ms: int = 1100,
+        barge_in_boost: float = 2.0,
+        allow_barge_in: bool = True,
+        allowed_origins: set[str] | None = None,
+    ):
+        self.host = host
+        self.port = port
+        self.llm = OpenAICompatClient(llm_url, llm_model, api_key=llm_key)
+        self.session = TutorSession(self.llm)
+        self.enable_audio = enable_audio
+        self.allowed_origins = allowed_origins or set()
+
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.server: asyncio.AbstractServer | None = None
+        self._clients: set[asyncio.StreamWriter] = set()
+        self._owner: asyncio.StreamWriter | None = None
+        self._state = "idle"
+        self._detail = "Ready"
+        self._epoch_lock = threading.Lock()
+        self._session_epoch = 0
+        self._active_turn_cancel: threading.Event | None = None
+        self._turn_lock = threading.Lock()
+        self._pending_tools: dict[str, tuple[threading.Event, dict[str, Any], asyncio.StreamWriter | None]] = {}
+        self._tool_seq = 0
+        self._audio: LeanAudioEngine | None = None
+
+        if enable_audio:
+            self._audio = LeanAudioEngine(
+                models_dir=models_dir,
+                piper_model=piper_model,
+                stt_model=stt_model,
+                cpu_threads=cpu_threads,
+                vad_threshold=vad_threshold,
+                noise_gate_db=noise_gate_db,
+                end_pause_ms=end_pause_ms,
+                barge_in_boost=barge_in_boost,
+                allow_barge_in=allow_barge_in,
+                on_event=self._emit_owner_threadsafe,
+                on_utterance=self._handle_utterance_async,
+                on_barge_in=self._interrupt_turn,
+                get_stt_prompt=lambda: build_stt_prompt(self.session.context),
+                get_epoch=self._get_epoch,
+            )
+
+    def _get_epoch(self) -> int:
+        with self._epoch_lock:
+            return self._session_epoch
+
+    def _bump_epoch(self) -> int:
+        with self._epoch_lock:
+            self._session_epoch += 1
+            return self._session_epoch
+
+    def _emit_owner_threadsafe(
+        self,
+        event: dict[str, Any],
+        expected_owner: asyncio.StreamWriter | None = None,
+        expected_epoch: int | None = None,
+    ) -> None:
+        with self._epoch_lock:
+            cur_epoch = self._session_epoch
+            cur_owner = self._owner
+        if expected_epoch is not None and expected_epoch != cur_epoch:
+            return
+        owner = cur_owner if expected_owner is None else expected_owner
+        epoch = cur_epoch if expected_epoch is None else expected_epoch
+        if self.loop and not self.loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._send_to_owner_if_current(event, owner, epoch), self.loop)
+
+    async def _send_to_owner_if_current(
+        self,
+        event: dict[str, Any],
+        expected_owner: asyncio.StreamWriter | None,
+        expected_epoch: int,
+    ) -> None:
+        if expected_owner is None or self._owner is not expected_owner or self._get_epoch() != expected_epoch:
+            return
+        await self._send_to_owner(event)
+
+    def _release_owner(self, writer: asyncio.StreamWriter) -> None:
+        with self._epoch_lock:
+            if self._owner is not writer:
+                return
+            self._owner = None
+        self._interrupt_turn(invalidate_session=True)
+        if self._audio:
+            self._audio.set_listening(False)
+
+    async def _send_to_writer(self, writer: asyncio.StreamWriter | None, event: dict[str, Any]) -> bool:
+        if writer is None:
+            return False
+        frame = _ws_encode_frame(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+        try:
+            writer.write(frame)
+            await writer.drain()
+            return True
+        except Exception:
+            self._clients.discard(writer)
+            self._release_owner(writer)
+            return False
+
+    async def _send_to_owner(self, event: dict[str, Any]) -> None:
+        if (
+            self._audio
+            and not self._audio.is_audio_available
+            and event.get("type") == "state"
+            and event.get("state") in {"listening", "hearing", "thinking", "speaking"}
+        ):
+            event = {"type": "state", "state": "error", "detail": self._audio._capture_error or "Audio capture unavailable"}
+        if event.get("type") == "state":
+            self._state = str(event.get("state", self._state))
+            self._detail = str(event.get("detail", ""))
+        await self._send_to_writer(self._owner, event)
+
+    async def _send_tool_call_if_active(
+        self,
+        expected_owner: asyncio.StreamWriter,
+        expected_epoch: int,
+        cancel_event: threading.Event,
+        call_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        done_event: threading.Event,
+    ) -> None:
+        if cancel_event.is_set() or self._owner is not expected_owner or self._get_epoch() != expected_epoch:
+            done_event.set()
+            return
+        sent = await self._send_to_writer(
+            expected_owner,
+            {"type": "tool_call", "id": call_id, "name": name, "arguments": arguments},
+        )
+        if not sent:
+            done_event.set()
+
+    def _interrupt_turn(self, invalidate_session: bool = False) -> None:
+        with self._epoch_lock:
+            if invalidate_session:
+                self._session_epoch += 1
+            cancel = self._active_turn_cancel
+            if cancel is not None:
+                cancel.set()
+        for cid, (ev, _, _) in list(self._pending_tools.items()):
+            ev.set()
+        if self._audio:
+            self._audio.stop_speaking()
+
+    def _dispatch_tool_to_browser(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        expected_owner: asyncio.StreamWriter | None,
+        expected_epoch: int,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any] | None:
+        if cancel_event.is_set() or expected_owner is None:
+            return None
+        if self._owner is not expected_owner or self._get_epoch() != expected_epoch:
+            return None
+        if not self.loop or self.loop.is_closed():
+            return None
+        self._tool_seq += 1
+        call_id = f"tool_{self._tool_seq}"
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        self._pending_tools[call_id] = (ev, box, expected_owner)
+        asyncio.run_coroutine_threadsafe(
+            self._send_tool_call_if_active(expected_owner, expected_epoch, cancel_event, call_id, name, arguments, ev),
+            self.loop,
+        )
+        ev.wait(timeout=10.0)
+        self._pending_tools.pop(call_id, None)
+        if cancel_event.is_set() or self._owner is not expected_owner or self._get_epoch() != expected_epoch:
+            return None
+        return box.get("result")
+
+    def _handle_utterance_async(self, text: str, epoch: int | None = None) -> None:
+        target_epoch = self._get_epoch() if epoch is None else epoch
+        threading.Thread(target=self._run_utterance_worker, args=(text, target_epoch), daemon=True).start()
+
+    def _run_utterance_worker(self, text: str, epoch: int) -> None:
+        with self._turn_lock:
+            turn_cancel = threading.Event()
+            with self._epoch_lock:
+                turn_owner = self._owner
+                if epoch != self._session_epoch or turn_owner is None:
+                    return
+                if self._audio and self._audio.paused.is_set():
+                    return
+                self._active_turn_cancel = turn_cancel
+            self._emit_owner_threadsafe(
+                {"type": "state", "state": "thinking", "detail": f"Thinking: {text[:60]}"},
+                expected_owner=turn_owner,
+                expected_epoch=epoch,
+            )
+            try:
+                on_clause = (
+                    (lambda clause: self._audio.speak_clause(clause, cancel_event=turn_cancel))
+                    if self._audio else None
+                )
+                outcome = self.session.run_turn(
+                    user_text=text,
+                    on_clause=on_clause,
+                    on_tool_call=lambda n, a: self._dispatch_tool_to_browser(n, a, turn_owner, epoch, turn_cancel),
+                    cancel_event=turn_cancel,
+                )
+                if self._audio and not turn_cancel.is_set():
+                    self._audio.finish_speaking(cancel_event=turn_cancel)
+                if not turn_cancel.is_set() and epoch == self._get_epoch():
+                    self._emit_owner_threadsafe({
+                        "type": "turn",
+                        "user": outcome.user,
+                        "assistant": outcome.assistant,
+                        "toolCalls": outcome.tool_calls,
+                        "ttfaMs": outcome.ttfa_ms,
+                    }, expected_owner=turn_owner, expected_epoch=epoch)
+            except Exception as exc:
+                if not turn_cancel.is_set() and epoch == self._get_epoch():
+                    self._emit_owner_threadsafe(
+                        {"type": "state", "state": "error", "detail": str(exc)[:180]},
+                        expected_owner=turn_owner,
+                        expected_epoch=epoch,
+                    )
+                return
+            finally:
+                if turn_cancel.is_set() and self._audio:
+                    self._audio.stop_speaking()
+                with self._epoch_lock:
+                    if self._active_turn_cancel is turn_cancel:
+                        self._active_turn_cancel = None
+
+            if epoch != self._get_epoch():
+                return
+            if self._audio:
+                if not self._audio.is_audio_available:
+                    next_state = "error"
+                    next_detail = self._audio._capture_error or "Audio capture unavailable"
+                elif self._audio.paused.is_set():
+                    next_state, next_detail = "paused", "Mic muted"
+                else:
+                    next_state, next_detail = "listening", "Listening..."
+            else:
+                next_state, next_detail = "listening", "Ready"
+            self._emit_owner_threadsafe(
+                {"type": "state", "state": next_state, "detail": next_detail},
+                expected_owner=turn_owner,
+                expected_epoch=epoch,
+            )
+
+    async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+        except Exception:
+            writer.close()
+            return
+
+        lines = raw_head.decode("latin1").split("\r\n")
+        if not lines:
+            writer.close()
+            return
+        parts = lines[0].split(" ")
+        if len(parts) < 2:
+            writer.close()
+            return
+        method, target = parts[0].upper(), parts[1]
+        path = urllib.parse.urlparse(target).path
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        origin = headers.get("origin")
+        if not is_allowed_origin(origin, self.allowed_origins):
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+
+        cors = f"Access-Control-Allow-Origin: {origin}\r\n" if origin else ""
+
+        if method == "GET" and path == "/health":
+            payload = json.dumps({
+                "ok": True,
+                "service": "linguaplay-voice-agent",
+                "state": self._state,
+                "detail": self._detail,
+                "audio": bool(self._audio and self._audio.is_audio_available),
+                "llmUrl": self.llm.base_url,
+                "llmModel": self.llm.model,
+            }).encode("utf-8")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                f"{cors}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+            ).encode("latin1") + payload
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
+        if method == "GET" and path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            key = headers.get("sec-websocket-key", "")
+            if not key:
+                writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("latin1")).digest()).decode("latin1")
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("latin1")
+            writer.write(handshake)
+            await writer.drain()
+            await self._serve_ws(reader, writer)
+            return
+
+        writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async def _claim_owner(self, writer: asyncio.StreamWriter) -> None:
+        with self._epoch_lock:
+            prev = self._owner
+            if prev is writer:
+                return
+            self._owner = writer
+        self._interrupt_turn(invalidate_session=True)
+        self.session.update_context({})
+        if prev is not None:
+            await self._send_to_writer(prev, {"type": "state", "state": "paused", "detail": "Live active in another tab"})
+
+    async def _serve_ws(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._clients.add(writer)
+        with self._epoch_lock:
+            if self._owner is None:
+                self._owner = writer
+            is_owner = self._owner is writer
+        try:
+            audio_ok = bool(self._audio and self._audio.is_audio_available)
+            if self._audio and not audio_ok:
+                initial_state = "error"
+                initial_detail = self._audio._capture_error or "Audio capture unavailable"
+            elif not is_owner:
+                initial_state, initial_detail = "paused", "Connected"
+            elif not self._audio:
+                initial_state, initial_detail = "listening", "Connected"
+            else:
+                initial_state = "paused" if self._audio.paused.is_set() else "listening"
+                initial_detail = "Connected"
+            hello = {"type": "state", "state": initial_state, "detail": initial_detail, "audio": audio_ok}
+            writer.write(_ws_encode_frame(json.dumps(hello).encode("utf-8")))
+            await writer.drain()
+
+            while True:
+                frame = await _ws_read_frame(reader)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:  # close
+                    writer.write(_ws_encode_frame(b"", opcode=0x8))
+                    await writer.drain()
+                    break
+                if opcode == 0x9:  # ping
+                    writer.write(_ws_encode_frame(payload, opcode=0xA))
+                    await writer.drain()
+                    continue
+                if opcode != 0x1:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                await self._handle_ws_message(msg, writer)
+        except Exception:
+            pass
+        finally:
+            self._clients.discard(writer)
+            self._release_owner(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _handle_ws_message(self, msg: dict[str, Any], writer: asyncio.StreamWriter) -> None:
+        mtype = msg.get("type")
+        if mtype == "ping":
+            writer.write(_ws_encode_frame(json.dumps({"type": "pong"}).encode("utf-8")))
+            await writer.drain()
+        elif mtype == "context":
+            if writer is self._owner:
+                self.session.update_context(msg.get("context") if isinstance(msg.get("context"), dict) else msg)
+        elif mtype == "tool_result":
+            cid = str(msg.get("id") or "")
+            pending = self._pending_tools.get(cid)
+            if pending and pending[2] is writer:
+                ev, box, _ = pending
+                box["result"] = {
+                    "ok": bool(msg.get("ok")),
+                    "spoken": clamp_str(msg.get("spoken"), 120),
+                    "result": clamp_str(msg.get("result"), 240),
+                }
+                ev.set()
+        elif mtype == "utterance":
+            text = clamp_str(msg.get("text"), 500)
+            if text and writer is self._owner:
+                self._handle_utterance_async(text, self._get_epoch())
+        elif mtype == "cmd":
+            cmd = msg.get("cmd")
+            if cmd in {"start", "resume"}:
+                await self._claim_owner(writer)
+                if self._audio:
+                    self._audio.set_listening(True)
+                else:
+                    await self._send_to_owner({"type": "state", "state": "listening", "detail": "Listening..."})
+            elif cmd == "pause":
+                if writer is self._owner:
+                    self._interrupt_turn(invalidate_session=True)
+                    if self._audio:
+                        self._audio.set_listening(False)
+                    else:
+                        await self._send_to_owner({"type": "state", "state": "paused", "detail": "Mic muted"})
+            elif cmd == "stop_speaking":
+                if writer is self._owner:
+                    self._interrupt_turn(invalidate_session=True)
+                    await self._send_to_owner({"type": "state", "state": "listening", "detail": "Listening..."})
+            elif cmd == "reset_history":
+                if writer is self._owner:
+                    self._interrupt_turn(invalidate_session=True)
+                    self.session.reset_history()
+                    await self._send_to_owner({"type": "cleared"})
+
+    async def start_async(self) -> int:
+        self.loop = asyncio.get_running_loop()
+        if self._audio:
+            await asyncio.to_thread(self._audio.start)
+        self.server = await asyncio.start_server(self._handle_connection, self.host, self.port)
+        sockets = self.server.sockets or []
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
+        self._state = "paused" if self._audio else "idle"
+        self._detail = "Ready"
+        return self.port
+
+    async def stop_async(self) -> None:
+        self._interrupt_turn()
+        if self._audio:
+            self._audio.shutdown()
+        for w in list(self._clients):
+            try:
+                w.close()
+            except Exception:
+                pass
+        self._clients.clear()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+            self.server = None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="LinguaPlay lean local live voice agent service")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--llm-url", default=os.environ.get("LINGUAPLAY_AGENT_LLM_URL", "http://127.0.0.1:8080/v1"))
+    p.add_argument("--llm-model", default=os.environ.get("LINGUAPLAY_AGENT_LLM_MODEL", "local-llm"))
+    p.add_argument("--llm-key", default=os.environ.get("LINGUAPLAY_AGENT_LLM_KEY", ""))
+    p.add_argument("--models-dir", type=Path, default=None)
+    p.add_argument("--piper-model", default=None)
+    p.add_argument("--stt-model", default="tiny.en")
+    p.add_argument("--cpu-threads", type=int, default=4)
+    p.add_argument("--vad-threshold", type=float, default=0.65)
+    p.add_argument("--noise-gate-db", type=float, default=-44.0)
+    p.add_argument("--end-pause-ms", type=int, default=1100)
+    p.add_argument("--barge-in-boost", type=float, default=2.0)
+    p.add_argument("--no-barge-in", action="store_true")
+    p.add_argument("--no-audio", action="store_true", help="Run WebSocket/LLM service without PipeWire mic/TTS")
+    p.add_argument("--allowed-origin", action="append", default=[])
+    return p.parse_args(argv)
+
+
+async def _run_cli(args: argparse.Namespace) -> None:
+    srv = VoiceAgentServer(
+        host=args.host,
+        port=args.port,
+        llm_url=args.llm_url,
+        llm_model=args.llm_model,
+        llm_key=args.llm_key,
+        enable_audio=not args.no_audio,
+        models_dir=args.models_dir,
+        piper_model=args.piper_model,
+        stt_model=args.stt_model,
+        cpu_threads=args.cpu_threads,
+        vad_threshold=args.vad_threshold,
+        noise_gate_db=args.noise_gate_db,
+        end_pause_ms=args.end_pause_ms,
+        barge_in_boost=args.barge_in_boost,
+        allow_barge_in=not args.no_barge_in,
+        allowed_origins=set(args.allowed_origin),
+    )
+    bound_port = await srv.start_async()
+    print(f"[LinguaPlay Voice Agent] Listening on http://{args.host}:{bound_port} (audio={not args.no_audio}, llm={args.llm_url})", flush=True)
+
+    stop_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_ev.set)
+        except NotImplementedError:
+            pass
+    try:
+        await stop_ev.wait()
+    finally:
+        await srv.stop_async()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    asyncio.run(_run_cli(args))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

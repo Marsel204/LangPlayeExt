@@ -157,6 +157,16 @@
 #linguaplay-yt-widget[hidden], #linguaplay-yt-widget.collapsed, #linguaplay-yt-widget [hidden] { display: none !important; }
 #linguaplay-yt-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 3px; width: max-content; max-width: 100%; padding: 4px; border: 1px solid #45434c; border-radius: 8px; background: #17191cf5; box-shadow: 0 8px 24px #0004; }
 #linguaplay-yt-widget .linguaplay-bar-btn { min-height: 32px; padding: 4px 8px; border: 0; background: transparent; font-size: 12px; }
+#linguaplay-voice-btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+#linguaplay-voice-btn .lp-voice-dot { width: 7px; height: 7px; border-radius: 50%; background: #7f7b87; flex: none; }
+#linguaplay-voice-btn[aria-pressed="true"] { background: #2b2638; color: #ece6ff; }
+#linguaplay-voice-btn[data-voice-state="listening"] .lp-voice-dot { background: #34d399; }
+#linguaplay-voice-btn[data-voice-state="hearing"] .lp-voice-dot { background: #f472b6; box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.28); }
+#linguaplay-voice-btn[data-voice-state="thinking"] .lp-voice-dot,
+#linguaplay-voice-btn[data-voice-state="connecting"] .lp-voice-dot,
+#linguaplay-voice-btn[data-voice-state="starting"] .lp-voice-dot { background: #fbbf24; }
+#linguaplay-voice-btn[data-voice-state="speaking"] .lp-voice-dot { background: #c4b5fd; box-shadow: 0 0 0 3px rgba(196, 181, 253, 0.28); }
+#linguaplay-voice-btn[data-voice-state="error"] .lp-voice-dot { background: #f87171; }
 #linguaplay-yt-widget #linguaplay-reading-mode { width: 112px; min-width: 0; max-width: 35vw; height: 32px; min-height: 32px; padding: 4px 6px; border: 0; font-size: 12px; color: #d6c9f3; cursor: pointer; }
 #linguaplay-yt-widget .linguaplay-toolbar-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; box-sizing: border-box; width: 30px; height: 32px; min-height: 32px; padding: 6px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
 #linguaplay-yt-widget svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }

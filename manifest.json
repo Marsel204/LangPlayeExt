@@ -52,6 +52,7 @@
         "lib/yomitan-deinflector.js",
         "js/grammar-patterns.js",
         "js/explainer-video.js",
+        "js/voice-agent.js",
         "content.js"
       ],
       "css": [

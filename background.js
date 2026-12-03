@@ -1532,6 +1532,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === 'TEST_VOICE_AGENT') {
+    (async () => {
+      try {
+        if (!isTrustedExtensionSender(sender)) throw new Error('Untrusted voice agent request');
+        const config = await localStorageCall('get', ['linguaplay_voice_agent_url']);
+        const rawUrl = (isOptionsExtensionSender(sender) && typeof request.url === 'string' && request.url.trim())
+          ? request.url.trim()
+          : (config.linguaplay_voice_agent_url || 'http://127.0.0.1:8787');
+        const endpoint = parseVoiceAgentEndpoint(rawUrl);
+        if (!endpoint.isLoopback && !await chrome.permissions.contains({ origins: [endpoint.origin] })) {
+          throw new Error('Allow access to this endpoint by saving it in Extension Settings');
+        }
+        const info = await checkVoiceAgentHealth(endpoint.healthUrl);
+        sendResponse({ success: true, ...info });
+      } catch (error) {
+        sendResponse({ success: false, error: error.message });
+      }
+    })();
+    return true;
+  }
+
   if (request.action === 'ADD_ANKI_NOTE') {
     (async () => {
       try {
@@ -1954,6 +1975,214 @@ async function fetchKugouLyrics(keyword, duration = 0) {
     return false;
   }
 });
+
+const VOICE_AGENT_DEFAULT_URL = 'http://127.0.0.1:8787';
+let voiceAgentStartPromise = null;
+
+function parseVoiceAgentEndpoint(raw) {
+  let parsed;
+  try {
+    parsed = new URL(typeof raw === 'string' && raw.trim() ? raw.trim() : VOICE_AGENT_DEFAULT_URL);
+  } catch {
+    throw new Error('Invalid Live Voice Agent URL');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Live Voice Agent URL must not include embedded credentials');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Live Voice Agent URL must use HTTP or HTTPS');
+  }
+  const httpProto = parsed.protocol;
+  const wsProto = httpProto === 'https:' ? 'wss:' : 'ws:';
+  const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/(?:ws|health)$/, '');
+  const httpBase = `${httpProto}//${parsed.host}${basePath}`;
+  const wsBase = `${wsProto}//${parsed.host}${basePath}`;
+  const isLoopback = httpProto === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  const port = parsed.port ? Number(parsed.port) : (httpProto === 'https:' ? 443 : 80);
+  return { origin: `${httpProto}//${parsed.hostname}/*`, httpBase, healthUrl: `${httpBase}/health`, wsUrl: `${wsBase}/ws`, isLoopback, port };
+}
+
+async function checkVoiceAgentHealth(healthUrl) {
+  const response = await fetch(healthUrl, { signal: AbortSignal.timeout(3000), credentials: 'omit' });
+  if (!response.ok) throw new Error(`Voice agent returned HTTP ${response.status}`);
+  const data = await response.json().catch(() => null);
+  if (!data || data.ok !== true || data.service !== 'linguaplay-voice-agent') {
+    throw new Error('Unexpected response from Live Voice Agent');
+  }
+  return {
+    state: typeof data.state === 'string' ? data.state : 'idle',
+    audio: data.audio === true,
+    llmUrl: typeof data.llmUrl === 'string' ? data.llmUrl : '',
+    llmModel: typeof data.llmModel === 'string' ? data.llmModel : ''
+  };
+}
+
+async function ensureLocalVoiceAgent() {
+  const config = await localStorageCall('get', ['linguaplay_voice_agent_url', 'linguaplay_voice_agent_autostart']);
+  const endpoint = parseVoiceAgentEndpoint(config.linguaplay_voice_agent_url || VOICE_AGENT_DEFAULT_URL);
+  try {
+    const info = await checkVoiceAgentHealth(endpoint.healthUrl);
+    return { success: true, started: false, ...info };
+  } catch { /* not running yet */ }
+  if (config.linguaplay_voice_agent_autostart !== true || !endpoint.isLoopback) {
+    return { success: false, started: false, error: `Live Voice Agent is not running at ${endpoint.httpBase}` };
+  }
+  if (!voiceAgentStartPromise) {
+    voiceAgentStartPromise = new Promise(resolve => {
+      try {
+        chrome.runtime.sendNativeMessage('com.linguaplay.server', { action: 'ensure_voice_agent', port: endpoint.port }, result => {
+          const error = chrome.runtime.lastError;
+          if (error) {
+            resolve({ success: false, error: 'Linux launcher is not configured for Live Voice Agent. Start native/voice_agent_service.py or install the launcher.' });
+          } else {
+            resolve(result || { success: false, error: 'No response from local launcher' });
+          }
+        });
+      } catch (error) {
+        resolve({ success: false, error: error.message });
+      }
+    }).finally(() => { voiceAgentStartPromise = null; });
+  }
+  return voiceAgentStartPromise;
+}
+
+if (chrome.runtime?.onConnect?.addListener) {
+  chrome.runtime.onConnect.addListener(port => {
+    if (port.name !== 'linguaplay-voice-agent') return;
+    if (!isTrustedExtensionSender(port.sender)) {
+      try { port.disconnect(); } catch {}
+      return;
+    }
+    let ws = null;
+    let closed = false;
+    let keepAlive = null;
+    const pendingOutbound = [];
+    const safePost = msg => {
+      if (closed) return;
+      try { port.postMessage(msg); } catch { closed = true; }
+    };
+    const cleanup = () => {
+      if (keepAlive !== null) { clearInterval(keepAlive); keepAlive = null; }
+      if (ws) {
+        const target = ws;
+        ws = null;
+        try {
+          if (target.readyState === WebSocket.OPEN) {
+            target.send(JSON.stringify({ type: 'cmd', cmd: 'pause' }));
+          }
+          target.close();
+        } catch {}
+      }
+    };
+    port.onDisconnect.addListener(() => {
+      closed = true;
+      cleanup();
+    });
+    port.onMessage.addListener(msg => {
+      if (closed || !msg || typeof msg !== 'object') return;
+      if (!['context', 'cmd', 'utterance', 'tool_result', 'ping'].includes(msg.type)) return;
+      const serialized = JSON.stringify(msg);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(serialized); } catch {}
+      } else if (pendingOutbound.length < 32) {
+        pendingOutbound.push(serialized);
+      }
+    });
+
+    const openSocket = (wsUrl) => new Promise((resolve, reject) => {
+      if (typeof WebSocket !== 'function') {
+        reject(new Error('WebSocket is unavailable in this browser runtime'));
+        return;
+      }
+      let settled = false;
+      const socket = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { socket.close(); } catch {}
+        reject(new Error('Timed out connecting to Live Voice Agent'));
+      }, 5000);
+      socket.addEventListener('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(socket);
+      }, { once: true });
+      socket.addEventListener('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('Could not connect to Live Voice Agent'));
+      }, { once: true });
+    });
+
+    (async () => {
+      try {
+        const config = await localStorageCall('get', ['linguaplay_voice_agent_url', 'linguaplay_voice_agent_autostart']);
+        if (closed) return;
+        const endpoint = parseVoiceAgentEndpoint(config.linguaplay_voice_agent_url || VOICE_AGENT_DEFAULT_URL);
+        if (!endpoint.isLoopback && !await chrome.permissions.contains({ origins: [endpoint.origin] })) {
+          throw new Error('Allow access to the Live Voice Agent URL in Extension Settings');
+        }
+        safePost({ type: 'state', state: 'connecting', detail: 'Connecting to Live Voice Agent…' });
+        let socket;
+        try {
+          socket = await openSocket(endpoint.wsUrl);
+        } catch (firstErr) {
+          if (closed) return;
+          if (config.linguaplay_voice_agent_autostart === true && endpoint.isLoopback) {
+            safePost({ type: 'state', state: 'starting', detail: 'Starting local voice agent…' });
+            const launched = await ensureLocalVoiceAgent();
+            if (closed) return;
+            if (!launched?.success) throw new Error(launched?.error || firstErr.message);
+            socket = await openSocket(endpoint.wsUrl);
+          } else {
+            throw firstErr;
+          }
+        }
+        if (closed) {
+          try { socket.close(); } catch {}
+          return;
+        }
+        ws = socket;
+        while (pendingOutbound.length) {
+          const item = pendingOutbound.shift();
+          try { ws.send(item); } catch {}
+        }
+        keepAlive = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try { ws.send(JSON.stringify({ type: 'ping' })); } catch {}
+          }
+        }, 20000);
+        ws.addEventListener('message', event => {
+          if (closed || typeof event.data !== 'string') return;
+          try {
+            const parsed = JSON.parse(event.data);
+            if (parsed && typeof parsed === 'object' && parsed.type !== 'pong') safePost(parsed);
+          } catch {}
+        });
+        ws.addEventListener('close', () => {
+          cleanup();
+          if (!closed) {
+            safePost({ type: 'state', state: 'off', detail: 'Disconnected' });
+            closed = true;
+            try { port.disconnect(); } catch {}
+          }
+        });
+        ws.addEventListener('error', () => {
+          if (!closed) safePost({ type: 'state', state: 'error', detail: 'Live Voice Agent connection lost' });
+        });
+      } catch (error) {
+        cleanup();
+        if (!closed) {
+          safePost({ type: 'state', state: 'error', detail: error.message || 'Live Voice Agent unavailable' });
+          closed = true;
+          try { port.disconnect(); } catch {}
+        }
+      }
+    })();
+  });
+}
 
 // Classic MV3 workers support bundled importScripts without remote code or eval.
 // Unit fixtures that execute background.js alone have no importScripts API.

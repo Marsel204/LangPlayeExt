@@ -96,6 +96,70 @@ def ensure_server(config):
         raise RuntimeError(f'Server.py did not become ready; see {state / "server.log"}')
 
 
+def is_agent_ready(port):
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f'http://127.0.0.1:{port}/health', timeout=2.0) as response:
+            data = json.loads(response.read(65536))
+            return data.get('ok') is True and data.get('service') == 'linguaplay-voice-agent'
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def ensure_voice_agent(config):
+    port = config.get('agent_port', 8787)
+    state = Path(config['state_dir'])
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / f'agent-{port}.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if is_agent_ready(port):
+            return {'success': True, 'started': False}
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(('127.0.0.1', port))
+            except OSError as error:
+                raise RuntimeError(f'Port {port} is occupied by a service that is not LinguaPlay Live Voice Agent') from error
+        service_path = Path(config.get('agent_service_path') or Path(__file__).with_name('voice_agent_service.py'))
+        if not service_path.is_file():
+            raise RuntimeError('The Live Voice Agent service is not configured. Reinstall with native/install_host.py --voice-agent.')
+        python_path = config.get('agent_python_path') or config['python_path']
+        if not Path(python_path).is_file() or not os.access(python_path, os.X_OK):
+            raise RuntimeError(f'Voice agent Python runtime not found: {python_path}')
+        cmd = [python_path, '-u', str(service_path), '--host', '127.0.0.1', '--port', str(port)]
+        if config.get('agent_llm_url'):
+            cmd += ['--llm-url', str(config['agent_llm_url'])]
+        if config.get('agent_llm_model'):
+            cmd += ['--llm-model', str(config['agent_llm_model'])]
+        if config.get('agent_models_dir'):
+            cmd += ['--models-dir', str(config['agent_models_dir'])]
+        if config.get('agent_stt_model'):
+            cmd += ['--stt-model', str(config['agent_stt_model'])]
+        if config.get('agent_no_audio'):
+            cmd.append('--no-audio')
+        env = os.environ.copy()
+        env['PATH'] = config.get('runtime_path', env.get('PATH', os.defpath))
+        with (state / 'voice-agent.log').open('ab') as log:
+            process = subprocess.Popen(
+                cmd, cwd=service_path.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True, close_fds=True, env=env,
+            )
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f'Live Voice Agent exited with status {process.returncode}; see {state / "voice-agent.log"}')
+            if is_agent_ready(port):
+                return {'success': True, 'started': True, 'pid': process.pid}
+            time.sleep(0.15)
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        raise RuntimeError(f'Live Voice Agent did not become ready; see {state / "voice-agent.log"}')
+
+
 def main():
     try:
         config = json.loads(Path(__file__).with_name('config.json').read_text())
@@ -108,6 +172,8 @@ def main():
         if isinstance(message, dict) and set(message) == {'action'} and message['action'] in {'router_startup_status', 'enable_router_startup', 'disable_router_startup', 'start_router'}:
             from router_autostart import startup_status, enable_autostart, disable_autostart, start_router
             result = {'router_startup_status': startup_status, 'enable_router_startup': lambda: enable_autostart(config.get('router_runtime_path', config.get('runtime_path'))), 'disable_router_startup': disable_autostart, 'start_router': start_router}[message['action']]()
+        elif isinstance(message, dict) and set(message) == {'action', 'port'} and message.get('action') == 'ensure_voice_agent' and type(message.get('port')) is int and message['port'] == config.get('agent_port', 8787):
+            result = ensure_voice_agent(config)
         elif not isinstance(message, dict) or set(message) != {'action', 'port'} or message.get('action') != 'ensure_server' or type(message.get('port')) is not int or message['port'] != config['port']:
             raise ValueError('Invalid startup request or port does not match the installed launcher')
         else:
