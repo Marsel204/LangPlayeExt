@@ -35,13 +35,24 @@ Using an environment with `onnxruntime`, `faster-whisper`, `piper-tts`, and `num
   --llm-key YOUR_9ROUTER_KEY
 ```
 
-### 2. Optional: bridge-only mode (no PipeWire / audio dependencies)
+### 2. Enable Japanese pronunciation
+
+Install Piper's Japanese support in the voice agent's Python environment and download the Japanese voice into the same models directory as the English voice.
+
+```bash
+/path/to/.venv/bin/python -m pip install 'piper-tts[ja]>=1.7.0'
+/path/to/.venv/bin/python -m piper.download_voices --data-dir /path/to/models/piper ja_JP-hi_fi_captain-medium
+```
+
+Start the service with `--models-dir /path/to/models`, or use that directory in the launcher setup below. The agent switches voices within mixed English and Japanese replies. With only the English voice installed, Japanese text still appears in Sensei Chat.
+
+### 3. Optional: bridge-only mode (no PipeWire / audio dependencies)
 
 ```bash
 python3 native/voice_agent_service.py --port 8787 --no-audio --llm-url http://127.0.0.1:8080/v1
 ```
 
-### 3. Optional: Linux on-demand launcher
+### 4. Optional: Linux on-demand launcher
 
 ```bash
 python3 native/install_host.py \

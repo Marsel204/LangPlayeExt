@@ -20,6 +20,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock, call
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('voice_agent_service', ROOT / 'native/voice_agent_service.py')
@@ -114,6 +115,34 @@ class _MockLLMServer:
 
 
 class VoiceAgentUnitTests(unittest.TestCase):
+    def test_speech_routes_japanese_to_its_voice(self):
+        audio = svc.LeanAudioEngine(
+            models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=1,
+            vad_threshold=0.65, noise_gate_db=-44, end_pause_ms=1100, barge_in_boost=2,
+            allow_barge_in=True, on_event=Mock(), on_utterance=Mock(),
+            on_barge_in=Mock(), get_stt_prompt=Mock(), get_epoch=Mock(),
+        )
+        voices = Mock()
+        audio._tts = voices.english
+        audio._tts_ja = voices.japanese
+        voices.english.synthesize.return_value = iter(())
+        voices.japanese.synthesize.return_value = iter(())
+        audio._speaking.set()
+
+        audio.speak_clause('Say **猫がいる** in Japanese.')
+        self.assertEqual(voices.mock_calls, [
+            call.english.synthesize('Say'),
+            call.japanese.synthesize('猫がいる'),
+            call.english.synthesize('in Japanese.'),
+        ])
+
+        voices.reset_mock()
+        audio._tts_ja = None
+        audio.speak_clause('猫がいる。 It means there is a cat.')
+        self.assertEqual(voices.mock_calls, [
+            call.english.synthesize('It means there is a cat.'),
+        ])
+
     def test_fast_path_commands_and_non_commands(self):
         ctx = {'activeWord': '懐かしい', 'playbackRate': 1.0}
         self.assertEqual(svc.match_fast_command('Pause the video please.', ctx)['name'], 'pause_video')
