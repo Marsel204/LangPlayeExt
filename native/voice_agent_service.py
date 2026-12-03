@@ -187,6 +187,16 @@ context.modules = [
 """
 
 
+_JAPANESE_CHAR = (
+    r"[々〆〇\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]"
+)
+_JAPANESE_WORD = rf"[0-9０-９]*{_JAPANESE_CHAR}+"
+_JAPANESE_SPEECH_RE = re.compile(
+    rf"({_JAPANESE_WORD}(?:[、。！？…「」『』（）\s]+{_JAPANESE_WORD})*[、。！？…]*)"
+)
+
+
 def clean_for_speech(text: str) -> str:
     text = _THINK_RE.sub("", text)
     text = _TOOL_XML_RE.sub("", text)
@@ -761,19 +771,25 @@ def _find_silero_onnx(models_dir: Path | None) -> Path:
     raise FileNotFoundError("silero_vad.onnx not found in models dir or site-packages")
 
 
+def _piper_model_dirs(models_dir: Path | None) -> Iterator[Path]:
+    if models_dir is not None:
+        yield models_dir / "piper"
+    yield Path.home() / "voice-agent-bench/models/piper"
+    yield Path.home() / ".local/share/linguaplay/agent/models/piper"
+
+
 def _find_piper_onnx(explicit: str | None, models_dir: Path | None) -> Path:
     if explicit:
         p = Path(explicit).expanduser()
         if p.is_file():
             return p
         raise FileNotFoundError(f"Piper model not found: {p}")
-    search_dirs = [d for d in (models_dir, Path.home() / "voice-agent-bench/models", Path.home() / ".local/share/linguaplay/agent/models") if d]
-    for base in search_dirs:
-        candidate = base / "piper" / "en_US-lessac-medium.onnx"
+    for directory in _piper_model_dirs(models_dir):
+        candidate = directory / "en_US-lessac-medium.onnx"
         if candidate.is_file():
             return candidate
-        for hit in base.glob("piper/*.onnx"):
-            if hit.is_file():
+        for hit in directory.glob("*.onnx"):
+            if hit.is_file() and not hit.name.startswith("ja_"):
                 return hit
     raise FileNotFoundError("Piper ONNX voice model not found; pass --piper-model or --models-dir")
 
@@ -885,6 +901,7 @@ class LeanAudioEngine:
         self._utterance_q: queue.Queue[Any] = queue.Queue(maxsize=4)
 
         self._tts: Any = None
+        self._tts_ja: Any = None
         self._tts_sr: int = 22050
         self._stt: Any = None
         self._vad: SileroVADRunner | None = None
@@ -918,19 +935,34 @@ class LeanAudioEngine:
         vad_sess = ort.InferenceSession(str(silero_path), sess_options=vad_opts, providers=["CPUExecutionProvider"])
         self._vad = SileroVADRunner(vad_sess, np)
 
-        piper_path = _find_piper_onnx(self.piper_model, self.models_dir)
-        cfg = PiperConfig.from_dict(json.loads(Path(f"{piper_path}.json").read_text(encoding="utf-8")))
         tts_opts = ort.SessionOptions()
         tts_opts.intra_op_num_threads = self.cpu_threads
         tts_opts.inter_op_num_threads = 1
         tts_opts.enable_cpu_mem_arena = False
-        self._tts = PiperVoice(
-            config=cfg,
-            session=ort.InferenceSession(str(piper_path), sess_options=tts_opts, providers=["CPUExecutionProvider"]),
-        )
-        self._tts_sr = cfg.sample_rate
+
+        def load_voice(path: Path) -> PiperVoice:
+            config = PiperConfig.from_dict(json.loads(Path(f"{path}.json").read_text(encoding="utf-8")))
+            session = ort.InferenceSession(str(path), sess_options=tts_opts, providers=["CPUExecutionProvider"])
+            return PiperVoice(config=config, session=session)
+
+        self._tts = load_voice(_find_piper_onnx(self.piper_model, self.models_dir))
+        self._tts_sr = self._tts.config.sample_rate
         for _ in self._tts.synthesize("Ready."):
             pass
+
+        for directory in _piper_model_dirs(self.models_dir):
+            piper_ja_path = next(iter(sorted(directory.glob("ja_*.onnx"))), None)
+            if piper_ja_path is None:
+                continue
+            try:
+                japanese_voice = load_voice(piper_ja_path)
+                for _ in japanese_voice.synthesize("準備できました。"):
+                    pass
+                self._tts_ja = japanese_voice
+                print(f"[LinguaPlay Voice Agent] Japanese voice: {piper_ja_path.stem}", flush=True)
+                break
+            except Exception as exc:
+                print(f"[LinguaPlay Voice Agent] Could not load Japanese voice {piper_ja_path}: {exc}", file=sys.stderr)
 
         self._stt = WhisperModel(
             self.stt_model,
@@ -1041,24 +1073,34 @@ class LeanAudioEngine:
     def speak_clause(self, text: str, cancel_event: threading.Event | None = None) -> None:
         if (cancel_event is not None and cancel_event.is_set()) or self._tts is None:
             return
-        cleaned = clean_for_speech(text)
-        if not cleaned:
-            return
-        if not self._speaking.is_set():
-            self.begin_speaking()
-            self.on_event({"type": "state", "state": "speaking", "detail": "Speaking..."})
-        for chunk in self._tts.synthesize(cleaned):
+        for index, segment in enumerate(_JAPANESE_SPEECH_RE.split(clean_for_speech(text))):
             if cancel_event is not None and cancel_event.is_set():
                 return
-            with self._speak_lock:
-                proc = self._play_proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                return
-            try:
-                proc.stdin.write(self._np.asarray(chunk.audio_int16_array, dtype=self._np.int16).tobytes())
-                proc.stdin.flush()
-            except OSError:
-                return
+            voice = self._tts_ja if index % 2 else self._tts
+            if voice is None or not any(char.isalnum() for char in segment):
+                continue
+            for chunk in voice.synthesize(segment.strip()):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                samples = chunk.audio_int16_array
+                if len(samples) == 0:
+                    continue
+                if chunk.sample_rate != self._tts_sr:
+                    rate_ratio = chunk.sample_rate / self._tts_sr
+                    positions = self._np.arange(round(len(samples) / rate_ratio)) * rate_ratio
+                    samples = self._np.interp(positions, self._np.arange(len(samples)), samples)
+                if not self._speaking.is_set():
+                    self.begin_speaking()
+                    self.on_event({"type": "state", "state": "speaking", "detail": "Speaking..."})
+                with self._speak_lock:
+                    proc = self._play_proc
+                if proc is None or proc.stdin is None or proc.poll() is not None:
+                    return
+                try:
+                    proc.stdin.write(self._np.asarray(samples, dtype=self._np.int16).tobytes())
+                    proc.stdin.flush()
+                except OSError:
+                    return
 
     def finish_speaking(self, cancel_event: threading.Event | None = None) -> None:
         with self._speak_lock:
