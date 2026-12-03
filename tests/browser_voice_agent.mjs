@@ -33,6 +33,11 @@ const mockLlm = http.createServer((req, res) => {
   req.on('end', () => {
     const parsed = JSON.parse(body || '{}');
     llmRequests.push(parsed);
+    if (!parsed.stream) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Those words work together as a phrase.' } }] }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'It adds regret, ' } }] })}\n\n`);
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'showing they ate all of it by mistake.' } }] })}\n\n`);
@@ -236,11 +241,67 @@ try {
   await until(() => evaluate(watchSession, 'Math.abs(document.querySelector("video").playbackRate - 0.75) < 0.01'), 'voice fast-path updated video playbackRate');
   assert.equal(llmRequests.length, 0, 'Fast-path command must skip LLM round-trip');
 
-  // Grounded tutoring turn -> verifies real grounded subtitle reached mock LLM and reply synced to Sensei chat drawer
-  agentProc.stdin.write('Why did they say 食べてしまった?\n');
+  // Ask after the subtitle has disappeared without moving back to it.
+  await evaluate(watchSession, `(() => {
+    const video = document.querySelector('video');
+    video.pause();
+    video.currentTime = 10.75;
+  })()`);
+  await until(() => evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token").length === 0'), 'Subtitle gap reached');
+  agentProc.stdin.write('Can you explain the whole sentence?\n');
   await until(() => evaluate(watchSession, 'document.getElementById("lp-chat-messages")?.textContent?.includes("adds regret")'), 'Sensei chat received live voice reply');
   assert.equal(llmRequests.length, 1);
   assert.ok(llmRequests[0].messages.at(-1).content.includes('昨日ケーキを全部食べてしまった。'), 'Grounded subtitle must reach LLM');
+  assert.ok(Math.abs(await evaluate(watchSession, 'document.querySelector("video").currentTime') - 10.75) < 0.05, 'Explanation must not seek');
+
+  // Select multiple words using the same two-click path available to mouse, keyboard and touch.
+  await evaluate(optSession, `chrome.storage.local.set({
+    linguaplay_9router_url: 'http://127.0.0.1:${llmPort}/v1', linguaplay_9router_model: 'test-sensei'
+  })`);
+  await evaluate(watchSession, 'document.querySelector("video").currentTime = 1');
+  await until(() => evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token").length >= 3'), 'Subtitle returns');
+  const phrase = await evaluate(watchSession, `(() => {
+    const words = () => document.querySelectorAll('.linguaplay-yt-token');
+    words()[2].click();
+    document.getElementById('lp-select-phrase').click();
+    words()[0].click();
+    return Array.from(document.querySelectorAll('.linguaplay-yt-token[aria-pressed="true"]'), word => word.dataset.word).join('');
+  })()`);
+  assert.ok(phrase.length >= 3);
+  assert.equal(await evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token[aria-pressed=true]").length'), 3);
+  assert.equal(await evaluate(watchSession, 'document.getElementById("lp-active-word").textContent'), phrase);
+  assert.equal(await evaluate(watchSession, 'document.activeElement.id'), 'lp-chat-input');
+  assert.equal(await evaluate(watchSession, 'document.getElementById("lp-quick-anki-btn").getClientRects().length'), 0);
+
+  await evaluate(watchSession, `(() => {
+    document.getElementById('lp-chat-input').value = 'Why?';
+    document.getElementById('lp-chat-send-btn').click();
+  })()`);
+  await until(() => evaluate(watchSession, 'document.getElementById("lp-chat-messages").textContent.includes("work together")'), 'Phrase answer from typed chat');
+  const typedPrompt = llmRequests.at(-1);
+  assert.ok(typedPrompt.messages[0].content.includes(`Selected Phrase: "${phrase}"`));
+  assert.ok(typedPrompt.messages[0].content.includes('昨日ケーキを全部食べてしまった。'));
+  assert.equal(typedPrompt.messages.at(-1).content, 'Why?');
+
+  agentProc.stdin.write('Is this casual?\n');
+  await until(() => llmRequests.length === 3, 'Selected phrase sent to live tutor');
+  assert.ok(llmRequests.at(-1).messages.at(-1).content.includes(`Selected phrase: "${phrase}"`));
+  await until(() => evaluate(watchSession, 'document.getElementById("lp-chat-messages").textContent.includes("Is this casual?")'), 'Phrase answer from live tutor');
+  await evaluate(watchSession, 'document.getElementById("lp-dismiss-btn").click()');
+  assert.equal(await evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token[aria-pressed=true]").length'), 0);
+
+  await rpc('Emulation.setDeviceMetricsOverride', { width: 420, height: 900, deviceScaleFactor: 1, mobile: false }, watchSession);
+  await evaluate(watchSession, `(() => {
+    const words = document.querySelectorAll('.linguaplay-yt-token');
+    words[0].click();
+    words[2].focus();
+    words[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }));
+  })()`);
+  assert.equal(await evaluate(watchSession, 'document.getElementById("lp-active-word").textContent'), phrase);
+  assert.equal(await evaluate(watchSession, 'document.activeElement.id'), 'lp-chat-input');
+  assert.equal(await evaluate(watchSession, 'document.documentElement.scrollWidth <= innerWidth'), true);
+  await evaluate(watchSession, 'document.getElementById("lp-dismiss-btn").click()');
+  await rpc('Emulation.clearDeviceMetricsOverride', {}, watchSession);
 
   // Click Live again -> disconnects cleanly
   await evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").click()');
@@ -252,6 +313,7 @@ try {
     watchLiveConnect: true,
     fastPathSpeedControl: true,
     groundedTutorTurnInDrawer: true,
+    phraseSelectionForChatAndVoice: true,
     cleanDisconnect: true
   }, null, 2));
 } finally {
