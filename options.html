@@ -169,6 +169,26 @@
               <p>If your browser saved it elsewhere, use that file's path. The script installs this extension's Linux helper and enables login startup. It does not need administrator access.</p>
             </div>
           </fieldset>
+          <fieldset class="optional-tool" id="group-voice-agent">
+            <legend>Live voice agent <span class="optional-label">Optional</span></legend>
+            <p class="tool-description">Talk hands-free with Sensei while watching. Uses the lean local voice service with grounded subtitle context.</p>
+            <div class="field">
+              <label for="voice-agent-url">Live Voice Agent URL</label>
+              <div class="field-row">
+                <input class="technical" type="text" id="voice-agent-url" placeholder="http://127.0.0.1:8787" value="http://127.0.0.1:8787">
+                <button id="test-voice-agent-btn" class="btn-secondary" type="button">Test Agent</button>
+              </div>
+              <p id="voice-agent-status-text" class="help-text" role="status" aria-live="polite">Start <code>native/voice_agent_service.py</code> locally, then toggle Live in the video player.</p>
+            </div>
+            <label class="check-row" for="voice-agent-autopause">
+              <input type="checkbox" id="voice-agent-autopause" checked>
+              <span>Pause video automatically when you speak<small>Keeps playback audio out of your question while Live is active.</small></span>
+            </label>
+            <label class="check-row" for="voice-agent-autostart">
+              <input type="checkbox" id="voice-agent-autostart">
+              <span>Start local voice agent on demand<small>Requires installing the Linux launcher with <code>--voice-agent</code>.</small></span>
+            </label>
+          </fieldset>
         </div>
       </section>
 

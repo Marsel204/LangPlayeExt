@@ -23,6 +23,7 @@ jobs:
       - run: node run_tests.js
       - run: python3 tests/test_native_host.py
       - run: python3 tests/test_router_autostart.py
+      - run: python3 tests/test_voice_agent_service.py
       - name: Verify generated content bundle
         run: |
           python3 -I build_content_js.py
