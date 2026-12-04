@@ -14,6 +14,30 @@ LinguaPlay includes an optional lean local Live Voice Agent (`native/voice_agent
 
 ## Quick Start
 
+### Use LinguaPlay's fine-tuned voice model on Linux
+
+The optional [LinguaPlay Qwen3 4B voice model](https://github.com/Marsel204/LangPlayeExt/releases/tag/voice-model-qwen3-4b-v1) serves Japanese tutoring and vocabulary requests locally. It is a Q4_K_M GGUF based on [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507). The download is 2.50 GB. Use a Linux host with at least 8 GB RAM or a supported GPU. CPU latency depends on available memory and compute.
+
+Install a `llama-server` build with Jinja tool calling. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Then download the model and register the launcher. The download helper verifies both release parts and the assembled GGUF with SHA-256.
+
+```bash
+python3 native/download_voice_model.py
+
+python3 native/install_host.py \
+  --voice-agent \
+  --agent-python /path/to/.venv/bin/python \
+  --agent-models-dir /path/to/audio-models \
+  --agent-local-model "$HOME/.local/share/linguaplay/models/linguaplay-q4_k_m.gguf" \
+  --agent-llama-server /path/to/llama-server \
+  --extension-id YOUR_EXTENSION_ID
+```
+
+Reload the extension. In **Settings → AI tutor → Live voice agent**, set the URL to `http://127.0.0.1:8787`, enable on-demand startup, and click **Test Agent**. The launcher starts the Voice Agent and its authenticated llama-server on loopback. The status should report `linguaplay-voice-q4-k-m`. Then toggle **Live** in the player.
+
+If another Voice Agent is running on the same port, stop it before switching. You can also use a separate `--agent-port` and update the extension URL to match. Use `--agent-llama-port` if port 8081 is occupied. To return to a separately managed backend, rerun the installer with `--voice-agent --agent-llm-url YOUR_URL --agent-llm-model YOUR_MODEL` and the same extension ID, then restart the Voice Agent.
+
+On the frozen evaluation, the adapter improved spoken rubric accuracy from 72/130 to 95/130 and exact vocabulary calls from 3/5 to 5/5. Those results used the NF4 adapter on Colab. The GGUF is opt-in because hardware latency and evaluation results can differ. The service asks which word to act on when a vocabulary command points only at a highlighted phrase.
+
 ### 1. Run with an existing local `llama-server` (CPU or GPU) or 9Router
 
 Using an environment with `onnxruntime`, `faster-whisper`, `piper-tts`, and `numpy` (such as `/home/marsel/voice-agent-bench/.venv/bin/python`):

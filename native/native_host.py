@@ -127,10 +127,15 @@ def ensure_voice_agent(config):
         if not Path(python_path).is_file() or not os.access(python_path, os.X_OK):
             raise RuntimeError(f'Voice agent Python runtime not found: {python_path}')
         cmd = [python_path, '-u', str(service_path), '--host', '127.0.0.1', '--port', str(port)]
-        if config.get('agent_llm_url'):
-            cmd += ['--llm-url', str(config['agent_llm_url'])]
-        if config.get('agent_llm_model'):
-            cmd += ['--llm-model', str(config['agent_llm_model'])]
+        local_llm = config.get('agent_local_llm')
+        if local_llm:
+            cmd += ['--local-model', local_llm['model'], '--llama-server', local_llm['executable'],
+                    '--llama-port', str(local_llm['port'])]
+        else:
+            if config.get('agent_llm_url'):
+                cmd += ['--llm-url', str(config['agent_llm_url'])]
+            if config.get('agent_llm_model'):
+                cmd += ['--llm-model', str(config['agent_llm_model'])]
         if config.get('agent_models_dir'):
             cmd += ['--models-dir', str(config['agent_models_dir'])]
         if config.get('agent_stt_model'):
@@ -144,7 +149,7 @@ def ensure_voice_agent(config):
                 cmd, cwd=service_path.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=True, close_fds=True, env=env,
             )
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + (110 if local_llm else 25)
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(f'Live Voice Agent exited with status {process.returncode}; see {state / "voice-agent.log"}')
@@ -153,7 +158,7 @@ def ensure_voice_agent(config):
             time.sleep(0.15)
         process.terminate()
         try:
-            process.wait(timeout=2)
+            process.wait(timeout=5 if local_llm else 2)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()

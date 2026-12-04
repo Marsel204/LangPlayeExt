@@ -25,6 +25,9 @@ def main():
     parser.add_argument('--agent-models-dir', type=Path, help='Directory containing Piper/Silero ONNX models')
     parser.add_argument('--agent-llm-url', default=None, help='OpenAI-compatible LLM base URL for the Live Voice Agent')
     parser.add_argument('--agent-llm-model', default=None, help='LLM model ID for the Live Voice Agent')
+    parser.add_argument('--agent-local-model', type=Path, help='GGUF to serve locally when the Live Voice Agent starts')
+    parser.add_argument('--agent-llama-server', type=Path, help='Path to llama-server for the local GGUF (defaults to PATH)')
+    parser.add_argument('--agent-llama-port', type=int, help='Loopback port for the local GGUF server (default 8081)')
     parser.add_argument('--agent-stt-model', default=None, help='faster-whisper model name (default tiny.en)')
     parser.add_argument('--agent-no-audio', action='store_true', help='Run the Live Voice Agent without local PipeWire mic/TTS')
     parser.add_argument('--install-dir', type=Path, default=Path.home() / '.local/share/linguaplay/native')
@@ -39,12 +42,32 @@ def main():
         parser.error('Use a valid port and 32-letter Chrome extension IDs')
     if args.agent_python is not None and not args.agent_python.is_file():
         parser.error('Python runtime must exist at --agent-python')
+    if any(value is not None for value in (args.agent_local_model, args.agent_llama_server, args.agent_llama_port)):
+        if not args.voice_agent or not args.agent_local_model:
+            parser.error('Use local model options with --voice-agent --agent-local-model')
+        if args.agent_llm_url is not None or args.agent_llm_model is not None:
+            parser.error('Choose either --agent-local-model or an external LLM URL/model')
+        args.agent_local_model = args.agent_local_model.expanduser().resolve()
+        if not args.agent_local_model.is_file():
+            parser.error('--agent-local-model must point to a GGUF file')
+        executable = args.agent_llama_server or shutil.which('llama-server')
+        args.agent_llama_server = Path(executable).expanduser().resolve() if executable else None
+        if not args.agent_llama_server or not args.agent_llama_server.is_file() or not os.access(args.agent_llama_server, os.X_OK):
+            parser.error('Install llama-server or provide an executable with --agent-llama-server')
+        llama_port = args.agent_llama_port if args.agent_llama_port is not None else 8081
+        if llama_port == args.agent_port or not 1 <= llama_port <= 65535:
+            parser.error('--agent-llama-port must be a valid port distinct from --agent-port')
     install_dir = args.install_dir.expanduser().resolve()
     install_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     allowed = [f'chrome-extension://{value}/' for value in sorted(set(args.extension_id))]
     config_path = install_dir / 'config.json'
     existing = json.loads(config_path.read_text()) if config_path.exists() else {}
     previous = existing if (args.router_only or args.voice_agent) else {}
+    local_llm = existing.get('agent_local_llm')
+    if args.agent_local_model:
+        local_llm = {'model': str(args.agent_local_model), 'executable': str(args.agent_llama_server), 'port': llama_port}
+    elif args.voice_agent and args.agent_llm_url:
+        local_llm = None
     allowed = sorted(set(allowed + previous.get('allowed_origins', [])))
     config = {
         'server_path': str(args.server.resolve()) if args.server else previous.get('server_path'), 'python_path': previous.get('python_path', sys.executable),
@@ -58,6 +81,7 @@ def main():
         'agent_models_dir': str(args.agent_models_dir.expanduser().resolve()) if args.agent_models_dir else existing.get('agent_models_dir'),
         'agent_llm_url': args.agent_llm_url or existing.get('agent_llm_url'),
         'agent_llm_model': args.agent_llm_model or existing.get('agent_llm_model'),
+        'agent_local_llm': local_llm,
         'agent_stt_model': args.agent_stt_model or existing.get('agent_stt_model'),
         'agent_no_audio': True if args.agent_no_audio else existing.get('agent_no_audio', False),
     }
@@ -81,7 +105,7 @@ def main():
         print(f'Registered: {target}')
     if config['server_path']:
         print(f'Server: {config["server_path"]} on 127.0.0.1:{config["port"]}')
-    print('Reload the extension. The Linux helper is ready for 9Router Settings controls.')
+    print('Reload the extension to use the installed Linux helper.')
 
 
 if __name__ == '__main__':

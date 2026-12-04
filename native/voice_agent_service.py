@@ -24,7 +24,10 @@ import json
 import os
 import queue
 import re
+import secrets
+import shutil
 import signal
+import socket
 import ssl
 import struct
 import subprocess
@@ -34,11 +37,14 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+LOCAL_MODEL_ALIAS = "linguaplay-voice-q4-k-m"
+LOCAL_MODEL_STARTUP_TIMEOUT = 90
 
 SYSTEM_PROMPT = (
     "You are LinguaPlay Sensei, a fast real-time Japanese voice tutor inside a video player. "
@@ -522,14 +528,20 @@ def match_fast_command(user_text: str, ctx: dict[str, Any]) -> dict[str, Any] | 
     return None
 
 
-def requested_vocabulary_tool(user_text: str) -> str | None:
+def vocabulary_request(user_text: str) -> tuple[str | None, str, str | None]:
     """Only vocabulary requests can delegate tool arguments to the model."""
     command = normalize_voice_command(user_text)
-    if re.fullmatch(r"(?:mark|set)\s+(?:.+\s+)?as\s+(?:known|learning)", command):
-        return "mark_word_status"
-    if re.fullmatch(r"(?:save|add)\s+(?:.+\s+)?to\s+anki", command):
-        return "save_anki_card"
-    return None
+    status = re.fullmatch(r"(?:mark|set)(?:\s+(.+?))?\s+as\s+(known|learning)", command)
+    if status:
+        return "mark_word_status", status[1] or "", status[2]
+    save = re.fullmatch(r"(?:save|add)(?:\s+(.+?))?\s+to\s+anki", command)
+    if save:
+        return "save_anki_card", save[1] or "", None
+    return None, "", None
+
+
+def requested_vocabulary_tool(user_text: str) -> str | None:
+    return vocabulary_request(user_text)[0]
 
 
 def validate_tool_call(name: str, raw_args: str | dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -791,7 +803,22 @@ class TutorSession:
                 on_clause(reply)
             return TurnOutcome(user=user_text, assistant=reply, tool_calls=[], ttfa_ms=0.0)
 
-        requested_tool = requested_vocabulary_tool(user_text)
+        requested_tool, target, status = vocabulary_request(user_text)
+        required_word = ""
+        if requested_tool:
+            generic_target = not target or re.fullmatch(
+                r"it|(?:(?:this|that|the)(?:\s+(?:selected|highlighted))?(?:\s+(?:one|word|phrase))?)"
+                r"|(?:selected|highlighted) (?:word|phrase)", target,
+            )
+            if generic_target:
+                required_word = ctx.get("activeWord", "") if not target.endswith("phrase") else ""
+                if not required_word:
+                    reply = "Which word should I save?" if status is None else "Which word should I mark?"
+                    if on_clause:
+                        on_clause(reply)
+                    return TurnOutcome(user=user_text, assistant=reply, tool_calls=[], ttfa_ms=0.0)
+            elif _JAPANESE_SPEECH_RE.fullmatch(target):
+                required_word = target
         tools = [tool for tool in LINGUAPLAY_TOOLS if tool["function"]["name"] == requested_tool]
         grounded = build_grounded_context(ctx)
         user_content = f"[{grounded}]\n{user_text}" if grounded else user_text
@@ -867,6 +894,10 @@ class TutorSession:
                 if not validated:
                     continue
                 tname, targs = validated
+                if (required_word and targs.get("word") != required_word) or (
+                    status and targs.get("status") != status
+                ):
+                    continue
                 executed_tools.append({"name": tname, "arguments": targs})
                 tool_res = on_tool_call(tname, targs) if on_tool_call else {"ok": True}
                 if cancel_event and cancel_event.is_set():
@@ -1548,6 +1579,7 @@ class VoiceAgentServer:
         llm_url: str = "http://127.0.0.1:8080/v1",
         llm_model: str = "local-llm",
         llm_key: str = "",
+        llm_timeout: float = 25.0,
         enable_audio: bool = True,
         models_dir: Path | None = None,
         piper_model: str | None = None,
@@ -1562,7 +1594,7 @@ class VoiceAgentServer:
     ):
         self.host = host
         self.port = port
-        self.llm = OpenAICompatClient(llm_url, llm_model, api_key=llm_key)
+        self.llm = OpenAICompatClient(llm_url, llm_model, api_key=llm_key, timeout=llm_timeout)
         self.session = TutorSession(self.llm)
         self.enable_audio = enable_audio
         self.allowed_origins = allowed_origins or set()
@@ -2025,6 +2057,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--llm-url", default=os.environ.get("LINGUAPLAY_AGENT_LLM_URL", "http://127.0.0.1:8080/v1"))
     p.add_argument("--llm-model", default=os.environ.get("LINGUAPLAY_AGENT_LLM_MODEL", "local-llm"))
     p.add_argument("--llm-key", default=os.environ.get("LINGUAPLAY_AGENT_LLM_KEY", ""))
+    p.add_argument("--local-model", type=Path, help="Launch a private llama-server with this GGUF")
+    p.add_argument("--llama-server", type=Path, help="llama-server executable (default: search PATH)")
+    p.add_argument("--llama-port", type=int, default=8081, help="Loopback port for the managed llama-server")
     p.add_argument("--models-dir", type=Path, default=None)
     p.add_argument("--piper-model", default=None)
     p.add_argument("--stt-model", default="tiny.en")
@@ -2036,16 +2071,96 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-barge-in", action="store_true")
     p.add_argument("--no-audio", action="store_true", help="Run WebSocket/LLM service without PipeWire mic/TTS")
     p.add_argument("--allowed-origin", action="append", default=[])
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.local_model:
+        args.local_model = args.local_model.expanduser().resolve()
+        if not args.local_model.is_file():
+            p.error("--local-model must point to a GGUF file")
+        executable = args.llama_server or shutil.which("llama-server")
+        args.llama_server = Path(executable).expanduser().resolve() if executable else None
+        if not args.llama_server or not args.llama_server.is_file() or not os.access(args.llama_server, os.X_OK):
+            p.error("Install llama-server or provide an executable with --llama-server")
+        if args.llama_port == args.port or not 1 <= args.llama_port <= 65535:
+            p.error("--llama-port must be a valid port distinct from --port")
+    return args
 
 
-async def _run_cli(args: argparse.Namespace) -> None:
+def local_llm_ready(port: int, key: str) -> bool:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        connection.request("GET", "/v1/models", headers={"Authorization": f"Bearer {key}"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(65536))
+        return any(model.get("id") == LOCAL_MODEL_ALIAS for model in data.get("data", []))
+    except (OSError, ValueError, AttributeError, TypeError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+@asynccontextmanager
+async def managed_llm(args: argparse.Namespace, stop: asyncio.Event):
+    if not args.local_model:
+        yield None
+        return
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", args.llama_port))
+        except OSError as error:
+            raise RuntimeError(f"Local model port {args.llama_port} is in use. Choose another --llama-port.") from error
+
+    args.llm_key = secrets.token_urlsafe(32)
+    args.llm_url = f"http://127.0.0.1:{args.llama_port}/v1"
+    args.llm_model = LOCAL_MODEL_ALIAS
+    env = {**os.environ, "LLAMA_API_KEY": args.llm_key}
+    library_dirs = [str(args.llama_server.parent)]
+    if env.get("LD_LIBRARY_PATH"):
+        library_dirs.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(library_dirs)
+    process = await asyncio.create_subprocess_exec(
+        str(args.llama_server), "--model", str(args.local_model),
+        "--host", "127.0.0.1", "--port", str(args.llama_port), "--alias", LOCAL_MODEL_ALIAS,
+        "--ctx-size", "2048", "--parallel", "1", "--jinja", "--no-webui", "--no-warmup",
+        env=env, stdin=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + LOCAL_MODEL_STARTUP_TIMEOUT
+        while not stop.is_set():
+            if process.returncode is not None:
+                raise RuntimeError(f"llama-server exited during startup ({process.returncode})")
+            if await asyncio.to_thread(local_llm_ready, args.llama_port, args.llm_key):
+                yield process
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("llama-server did not load the model within 90 seconds")
+            await asyncio.sleep(0.2)
+        yield None
+    finally:
+        if process.returncode is None:
+            try:
+                process.terminate()
+                await asyncio.wait_for(process.wait(), timeout=3)
+            except ProcessLookupError:
+                pass
+            except TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+
+async def serve_voice_agent(args: argparse.Namespace, stop: asyncio.Event, model_process) -> None:
     srv = VoiceAgentServer(
         host=args.host,
         port=args.port,
         llm_url=args.llm_url,
         llm_model=args.llm_model,
         llm_key=args.llm_key,
+        llm_timeout=120 if model_process else 25,
         enable_audio=not args.no_audio,
         models_dir=args.models_dir,
         piper_model=args.piper_model,
@@ -2058,20 +2173,34 @@ async def _run_cli(args: argparse.Namespace) -> None:
         allow_barge_in=not args.no_barge_in,
         allowed_origins=set(args.allowed_origin),
     )
-    bound_port = await srv.start_async()
-    print(f"[LinguaPlay Voice Agent] Listening on http://{args.host}:{bound_port} (audio={not args.no_audio}, llm={args.llm_url})", flush=True)
+    tasks = []
+    try:
+        bound_port = await srv.start_async()
+        print(f"[LinguaPlay Voice Agent] Listening on http://{args.host}:{bound_port} (audio={not args.no_audio}, llm={args.llm_url})", flush=True)
+        tasks.append(asyncio.create_task(stop.wait()))
+        if model_process:
+            tasks.append(asyncio.create_task(model_process.wait()))
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if not stop.is_set():
+            raise RuntimeError(f"llama-server stopped ({model_process.returncode})")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await srv.stop_async()
 
-    stop_ev = asyncio.Event()
+
+async def _run_cli(args: argparse.Namespace) -> None:
+    stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop_ev.set)
+            loop.add_signal_handler(sig, stop.set)
         except NotImplementedError:
             pass
-    try:
-        await stop_ev.wait()
-    finally:
-        await srv.stop_async()
+    async with managed_llm(args, stop) as model_process:
+        if not stop.is_set():
+            await serve_voice_agent(args, stop, model_process)
 
 
 def main(argv: list[str] | None = None) -> int:

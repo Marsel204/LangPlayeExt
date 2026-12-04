@@ -177,6 +177,48 @@ class VoiceAgentUnitTests(unittest.TestCase):
         self.assertEqual(outcome.assistant, 'It means they ate it all.')
         spoken.assert_called_once_with(outcome.assistant)
 
+    def test_vague_phrase_action_requires_a_word(self):
+        llm = Mock()
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '池の氷が溶け始めている。', 'selectedPhrase': '溶け始めている'})
+        callback = Mock(return_value={'ok': True})
+        spoken = Mock()
+        for text, prompt in [
+            ('Save this to Anki, please.', 'Which word should I save?'),
+            ('Could you mark the selected phrase as known?', 'Which word should I mark?'),
+        ]:
+            outcome = session.run_turn(text, on_clause=spoken, on_tool_call=callback)
+            self.assertEqual(outcome.tool_calls, [])
+            self.assertEqual(outcome.assistant, prompt)
+        self.assertEqual(spoken.call_args_list, [call('Which word should I save?'), call('Which word should I mark?')])
+        callback.assert_not_called()
+        llm.stream_chat.assert_not_called()
+
+        # An explicitly named word in the same subtitle is actionable.
+        llm.stream_chat.return_value = iter([
+            {'choices': [{'delta': {'tool_calls': [{
+                'index': 0, 'function': {'name': 'save_anki_card', 'arguments': '{"word":"氷"}'},
+            }]}}]},
+        ])
+        outcome = session.run_turn('Save 氷 to Anki.', on_tool_call=callback)
+        self.assertEqual(outcome.tool_calls, [{'name': 'save_anki_card', 'arguments': {'word': '氷'}}])
+        callback.assert_called_once_with('save_anki_card', {'word': '氷'})
+
+    def test_vocab_model_cannot_substitute_a_word_or_status(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter([
+            {'choices': [{'delta': {'tool_calls': [
+                {'index': 0, 'function': {'name': 'mark_word_status', 'arguments': '{"word":"風","status":"known"}'}},
+                {'index': 1, 'function': {'name': 'mark_word_status', 'arguments': '{"word":"氷","status":"learning"}'}},
+            ]}}]},
+        ])
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '氷が溶ける。', 'activeWord': '氷'})
+        callback = Mock(return_value={'ok': True})
+        outcome = session.run_turn('Mark this word as known.', on_tool_call=callback)
+        self.assertEqual(outcome.tool_calls, [])
+        callback.assert_not_called()
+
     def test_explanation_prompts_for_missing_subtitle_and_reports_empty_reply(self):
         llm = Mock()
         llm.stream_chat.return_value = iter(())
@@ -451,6 +493,75 @@ class VoiceAgentServerIntegrationTests(unittest.TestCase):
         self.assertNotIn('Paused', out_timeout.assistant)
         out_llm_fail = sess.run_turn('Please mark 諦める as known', on_tool_call=lambda n, a: {'ok': False})
         self.assertNotIn('Marked', out_llm_fail.assistant)
+
+    def test_native_host_starts_and_stops_managed_llama_server(self):
+        ext_id = 'abcdefghijklmnopabcdefghijklmnop'
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as one, socket.socket() as two:
+            base = Path(temp)
+            one.bind(('127.0.0.1', 0))
+            two.bind(('127.0.0.1', 0))
+            agent_port, model_port = one.getsockname()[1], two.getsockname()[1]
+            one.close()
+            two.close()
+            model = base / 'model.gguf'
+            model.touch()
+            mock_binary = base / 'llama-server'
+            mock_binary.write_text(f'#!{sys.executable}\n' + '''
+import http.server, json, os, sys
+def flag(name):
+    return sys.argv[sys.argv.index(name) + 1]
+assert flag('--host') == '127.0.0.1'
+assert '--jinja' in sys.argv and '--no-webui' in sys.argv
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != '/v1/models' or self.headers.get('Authorization') != 'Bearer ' + os.environ['LLAMA_API_KEY']:
+            self.send_error(401)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({'data': [{'id': flag('--alias')}]}).encode())
+http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_forever()
+''')
+            mock_binary.chmod(0o700)
+            installer = [
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--agent-no-audio', '--agent-port', str(agent_port),
+                '--extension-id', ext_id, '--install-dir', str(base / 'native'),
+                '--state-dir', str(base / 'state'), '--user-data-dir', str(base / 'browser'),
+            ]
+            subprocess.run([*installer, '--agent-local-model', str(model),
+                            '--agent-llama-server', str(mock_binary), '--agent-llama-port', str(model_port)],
+                           check=True, stdout=subprocess.DEVNULL)
+            request = io.BytesIO()
+            native_host.write_message(request, {'action': 'ensure_voice_agent', 'port': agent_port})
+            result = subprocess.run([str(base / 'native/launch-server'), f'chrome-extension://{ext_id}/'],
+                                    input=request.getvalue(), capture_output=True, timeout=15, check=True)
+            started = native_host.read_message(io.BytesIO(result.stdout))
+            self.assertTrue(started['success'], started)
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{agent_port}/health', timeout=2) as result:
+                    health = json.load(result)
+                self.assertEqual(health['llmModel'], svc.LOCAL_MODEL_ALIAS)
+                self.assertEqual(health['llmUrl'], f'http://127.0.0.1:{model_port}/v1')
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(f'http://127.0.0.1:{model_port}/v1/models', timeout=2)
+                self.assertEqual(denied.exception.code, 401)
+                denied.exception.close()
+            finally:
+                os.kill(started['pid'], signal.SIGTERM)
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with socket.socket() as probe:
+                    if probe.connect_ex(('127.0.0.1', model_port)) != 0:
+                        break
+                time.sleep(0.05)
+            else:
+                self.fail('The managed llama-server remained live after the agent exited')
+            subprocess.run([*installer, '--agent-llm-url', f'http://127.0.0.1:{self.mock_llm.port}/v1'],
+                           check=True, stdout=subprocess.DEVNULL)
+            config = json.loads((base / 'native/config.json').read_text())
+            self.assertIsNone(config['agent_local_llm'])
 
     def test_single_owner_routing_and_stale_epoch_cancellation(self):
         async def scenario():
