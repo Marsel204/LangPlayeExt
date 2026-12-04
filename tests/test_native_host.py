@@ -112,6 +112,11 @@ class NativeHostTests(unittest.TestCase):
 
         self.assertFalse(send('install_voice_model', path='/arbitrary')['success'])
         self.assertFalse(send('select_voice_model')['success'])
+        model = base / '.local/share/linguaplay/models/linguaplay-q4_k_m.gguf'
+        model.parent.mkdir(parents=True)
+        abandoned = model.with_name(f'.{model.name}.partial')
+        abandoned.write_bytes(b'partial data from an interrupted download')
+
         def install():
             self.assertTrue(send('install_voice_model')['downloading'])
             for _ in range(100):
@@ -122,8 +127,8 @@ class NativeHostTests(unittest.TestCase):
             self.assertTrue(status['installed'], status)
 
         install()
-        model = base / '.local/share/linguaplay/models/linguaplay-q4_k_m.gguf'
         self.assertEqual(model.read_bytes(), payload)
+        self.assertFalse(abandoned.exists())
         self.assertTrue(send('select_voice_model')['selected'])
         chosen = json.loads(config_path.read_text())['agent_local_llm']
         self.assertEqual(chosen['profile'], 'tuned')
@@ -142,15 +147,22 @@ class NativeHostTests(unittest.TestCase):
         bin_dir.mkdir()
         executable = bin_dir / 'llama-server'
         marker = base / 'used-new-llama-path'
-        executable.write_text(f'#!/bin/sh\nprintf ok > "{marker}"\nexit 7\n')
+        executable.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{marker}"\nexit 7\n')
         executable.chmod(0o700)
         current = json.loads(config_path.read_text())
         current['agent_runtime_path'] = str(bin_dir)
-        current['agent_local_llm']['executable'] = str(base / 'missing-llama-server')
         config_path.write_text(json.dumps(current))
         self.assertTrue(send('voice_model_status')['llamaAvailable'])
         self.assertFalse(send('ensure_voice_agent', port=agent_port)['success'])
-        self.assertEqual(marker.read_text(), 'ok')
+        args = marker.read_text().splitlines()
+        self.assertEqual(int(args[args.index('--port') + 1]), chosen['port'])
+        marker.unlink()
+        with socket.socket() as late_occupant:
+            late_occupant.bind(('127.0.0.1', chosen['port']))
+            late_occupant.listen()
+            self.assertFalse(send('ensure_voice_agent', port=agent_port)['success'])
+            args = marker.read_text().splitlines()
+            self.assertNotIn(int(args[args.index('--port') + 1]), (chosen['port'], agent_port))
         self.assertFalse(send('restore_voice_model')['selected'])
         self.assertEqual(json.loads(config_path.read_text())['agent_local_llm'], previous)
 

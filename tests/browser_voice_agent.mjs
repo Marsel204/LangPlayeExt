@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -73,27 +74,15 @@ async def main():
     await srv.stop_async()
 asyncio.run(main())
 `;
-const agentProc = spawn('python3', [
+const startMarker = path.join(profile, 'start-voice-agent');
+const spawnAgent = () => spawn('python3', [
   '-u', '-c', agentRunner,
   path.join(root, 'native/voice_agent_service.py'),
   String(agentPort),
   `http://127.0.0.1:${llmPort}/v1`,
-  path.join(profile, 'start-voice-agent'),
+  startMarker,
 ], { stdio: ['pipe', 'pipe', 'pipe'] });
-
-async function waitAgentHealth() {
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${agentPort}/health`);
-      if (r.ok) {
-        const j = await r.json();
-        if (j.ok && j.service === 'linguaplay-voice-agent') return;
-      }
-    } catch {}
-    await delay(100);
-  }
-  throw new Error('voice_agent_service.py did not become healthy');
-}
+let agentProc = spawnAgent();
 
 const fixtureHtml = `<!doctype html><html><meta charset="utf-8"><title>Fixture Episode - Netflix</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#10151c;color:#ddd;font-family:system-ui}.watch-video{position:relative;width:100vw;height:100vh;background:#253640}.watch-video video{display:block;width:100%;height:100%;object-fit:contain}</style>
@@ -252,8 +241,21 @@ sys.stdout.buffer.write(struct.pack('=I', len(reply)) + reply)
     linguaplay_voice_agent_url: `http://127.0.0.1:${agentPort}`,
     linguaplay_voice_agent_autostart: true,
   });
-  await assert.rejects(fetch(`http://127.0.0.1:${agentPort}/health`), 'Agent stays off before Live is clicked');
+  const healthUrl = `http://127.0.0.1:${agentPort}/health`;
+  await assert.rejects(fetch(healthUrl), 'Agent stays off after saving Settings');
+  await evaluate(optSession, 'document.getElementById("test-voice-agent-btn").click()');
+  await until(async () => {
+    const status = await evaluate(optSession, 'document.getElementById("voice-agent-status-text").textContent');
+    assert.ok(!status.includes('Failed to fetch'), status);
+    return status.includes('test-cpu-sensei');
+  }, 'Test Agent starts the saved model');
 
+  // Start with the endpoint offline again to test the independent Live startup path.
+  const agentExited = once(agentProc, 'exit');
+  agentProc.stdin.end();
+  await agentExited;
+  await rm(startMarker);
+  agentProc = spawnAgent();
 
   // 4. Test Live Voice Agent on intercepted watch page
   const { targetId: watchTarget } = await rpc('Target.createTarget', { url: 'about:blank' });
@@ -280,6 +282,7 @@ sys.stdout.buffer.write(struct.pack('=I', len(reply)) + reply)
   await until(() => evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token").length > 0'), 'Japanese tokens rendered');
 
   // Click Live button -> connects through background.js WebSocket relay to native/voice_agent_service.py
+  await assert.rejects(fetch(healthUrl), 'Agent stays off before Live is clicked');
   await evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").click()');
   await until(() => evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").getAttribute("data-voice-state") === "listening"'), 'Live button connected & listening');
   await delay(150);
@@ -350,23 +353,6 @@ sys.stdout.buffer.write(struct.pack('=I', len(reply)) + reply)
   assert.equal(await evaluate(watchSession, 'document.documentElement.scrollWidth <= innerWidth'), true);
   await evaluate(watchSession, 'document.getElementById("lp-dismiss-btn").click()');
   await rpc('Emulation.clearDeviceMetricsOverride', {}, watchSession);
-
-  await waitAgentHealth();
-  await evaluate(optSession, `(() => {
-    const url = document.getElementById('voice-agent-url');
-    url.value = 'http://127.0.0.1:${agentPort}';
-    url.dispatchEvent(new Event('input'));
-    document.getElementById('test-voice-agent-btn').click();
-  })()`);
-  let lastStatusText = '';
-  try {
-    await until(async () => {
-      lastStatusText = await evaluate(optSession, 'document.getElementById("voice-agent-status-text").textContent');
-      return lastStatusText.includes('Live Voice Agent is online');
-    }, 'Test Agent online status');
-  } catch (e) {
-    throw new Error(`${e.message} (statusText=${JSON.stringify(lastStatusText)})`);
-  }
 
   // Click Live again -> disconnects cleanly
   await evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").click()');

@@ -32,10 +32,13 @@ def model_installed(model, receipt):
 
 def installed_llama(config):
     local = config.get('agent_local_llm') or {}
+    installed = shutil.which('llama-server', path=config.get('agent_runtime_path') or config.get('runtime_path'))
+    if local.get('profile') == 'tuned' and installed:
+        return installed
     saved = local.get('executable')
     if saved and Path(saved).is_file() and os.access(saved, os.X_OK):
         return saved
-    return shutil.which('llama-server', path=config.get('agent_runtime_path') or config.get('runtime_path'))
+    return installed
 
 
 def available_model_port(preferred, agent_port):

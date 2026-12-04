@@ -132,15 +132,17 @@ def ensure_voice_agent(config, config_path=None):
         local_llm = config.get('agent_local_llm')
         if local_llm:
             executable = local_llm['executable']
+            model_port = local_llm['port']
             if local_llm.get('profile') == 'tuned':
-                from voice_model_setup import installed_llama, model_installed
+                from voice_model_setup import available_model_port, installed_llama, model_installed
                 if not model_installed(Path(local_llm['model']), state / 'voice-model-verified.txt'):
                     raise RuntimeError('The local model needs verification. Use Download model in Settings.')
                 executable = installed_llama(config)
                 if not executable:
                     raise RuntimeError('llama-server is unavailable. Install it and update the Linux helper.')
+                model_port = available_model_port(model_port, port)
             cmd += ['--local-model', local_llm['model'], '--llama-server', executable,
-                    '--llama-port', str(local_llm['port'])]
+                    '--llama-port', str(model_port)]
         else:
             if config.get('agent_llm_url'):
                 cmd += ['--llm-url', str(config['agent_llm_url'])]
