@@ -839,6 +839,78 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  const voiceModelStatus = document.getElementById('voice-model-status');
+  if (voiceModelStatus) {
+    const install = document.getElementById('voice-model-install');
+    const select = document.getElementById('voice-model-select');
+    const restore = document.getElementById('voice-model-restore');
+    const buttons = [install, select, restore];
+    let timer;
+    let downloading = false;
+
+    async function updateVoiceModel(action = 'GET_VOICE_MODEL_STATUS') {
+      if (timer !== undefined) clearTimeout(timer);
+      for (const button of buttons) button.disabled = true;
+      try {
+        const result = await new Promise((resolve, reject) => {
+          chrome.runtime.sendMessage({ action }, reply => {
+            const error = chrome.runtime.lastError;
+            if (error) reject(new Error(error.message));
+            else resolve(reply);
+          });
+        });
+        if (!result?.success) {
+          if (result?.setupRequired) for (const button of buttons) button.hidden = true;
+          throw new Error(result?.error || 'The Linux helper did not respond.');
+        }
+        downloading = result.downloading;
+        install.hidden = result.installed || result.downloading;
+        install.textContent = result.unverified ? 'Verify or replace model' : 'Download model';
+        const endpoint = `http://127.0.0.1:${result.port}`;
+        const configured = voiceAgentUrl.value.trim() === endpoint && voiceAgentAutoStart.checked;
+        select.hidden = !result.installed || (result.selected && configured);
+        restore.hidden = !result.selected;
+        if (action === 'SELECT_VOICE_MODEL') {
+          select.hidden = true;
+          voiceAgentUrl.value = endpoint;
+          voiceAgentAutoStart.checked = true;
+          formChanged();
+          voiceModelStatus.textContent = result.restartRequired
+            ? 'Local model selected. Restart the running Voice Agent, then save Settings.'
+            : 'Local model selected. Save Settings, then toggle Live in the player.';
+        } else if (action === 'RESTORE_VOICE_MODEL') {
+          voiceModelStatus.textContent = result.restartRequired
+            ? 'Launcher backend restored. Restart the running Voice Agent to apply it.'
+            : 'Launcher backend restored.';
+        } else if (result.downloading) {
+          voiceModelStatus.textContent = 'Downloading and verifying the model…';
+        } else if (result.downloadError) {
+          voiceModelStatus.textContent = result.downloadError;
+        } else if (!result.installed) {
+          voiceModelStatus.textContent = 'Model ready to download.';
+        } else if (!result.llamaAvailable) {
+          voiceModelStatus.textContent = 'Model verified. Install llama-server and update the Linux helper to use it.';
+        } else {
+          voiceModelStatus.textContent = result.selected
+            ? 'Local model selected for the next launcher start.'
+            : 'Model verified and ready to use.';
+        }
+        select.disabled = !result.llamaAvailable;
+      } catch (error) {
+        voiceModelStatus.textContent = error.message;
+        select.disabled = false;
+      } finally {
+        install.disabled = restore.disabled = false;
+        if (downloading) timer = setTimeout(updateVoiceModel, 2500);
+      }
+    }
+
+    install.addEventListener('click', () => updateVoiceModel('INSTALL_VOICE_MODEL'));
+    select.addEventListener('click', () => updateVoiceModel('SELECT_VOICE_MODEL'));
+    restore.addEventListener('click', () => updateVoiceModel('RESTORE_VOICE_MODEL'));
+    updateVoiceModel();
+  }
+
   // Test the optional Sudachi parser
   testServerBtn.addEventListener('click', async () => {
     serverStatusText.textContent = 'Testing connection…';

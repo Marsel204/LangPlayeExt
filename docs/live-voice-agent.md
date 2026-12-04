@@ -18,7 +18,13 @@ LinguaPlay includes an optional lean local Live Voice Agent (`native/voice_agent
 
 The optional [LinguaPlay Qwen3 4B voice model](https://github.com/Marsel204/LangPlayeExt/releases/tag/voice-model-qwen3-4b-v1) serves Japanese tutoring and vocabulary requests locally. It is a Q4_K_M GGUF based on [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507). The download is 2.50 GB. Use a Linux host with at least 8 GB RAM or a supported GPU. CPU latency depends on available memory and compute.
 
-Install a `llama-server` build with Jinja tool calling. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Then download the model and register the launcher. The download helper verifies both release parts and the assembled GGUF with SHA-256.
+Install a `llama-server` build with Jinja tool calling and make it available on your terminal's PATH. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Install or update the [Linux on-demand launcher](#4-optional-linux-on-demand-launcher) once, then reload the extension.
+
+Open **Settings → AI tutor → Live voice agent → Fine-tuned local model** and click **Download model**. The launcher verifies both release parts and the assembled GGUF with SHA-256. Once it finishes, click **Use local model**, save Settings, and toggle **Live** in the video player. **Restore launcher backend** brings back the previous native backend and keeps the downloaded model available.
+
+The launcher applies a changed backend on the next Voice Agent start. Restart a Voice Agent that is already running. Update the Linux helper after adding `llama-server` to your PATH so the launcher can find it.
+
+For a manual setup, download the model and pass its path and the executable path directly to the launcher installer.
 
 ```bash
 python3 native/download_voice_model.py

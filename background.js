@@ -1394,6 +1394,28 @@ async function tryUpdateExistingAnkiNote(anki, deckName, front, back, tags, onBe
 
 // Innertube Android VR Caption Extraction Bridge in Background
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  const voiceModelActions = {
+    GET_VOICE_MODEL_STATUS: 'voice_model_status', INSTALL_VOICE_MODEL: 'install_voice_model',
+    SELECT_VOICE_MODEL: 'select_voice_model', RESTORE_VOICE_MODEL: 'restore_voice_model',
+  };
+  if (Object.prototype.hasOwnProperty.call(voiceModelActions, request.action)) {
+    if (!isOptionsExtensionSender(sender) || sender.frameId !== 0 || Object.keys(request).length !== 1) {
+      sendResponse({ success: false, error: 'Only extension Settings can manage the local voice model' });
+      return false;
+    }
+    try {
+      chrome.runtime.sendNativeMessage('com.linguaplay.server', { action: voiceModelActions[request.action] }, result => {
+        const error = chrome.runtime.lastError;
+        if (error || /Invalid startup request/.test(result?.error || '')) {
+          sendResponse({ success: false, setupRequired: true, error: 'Install or update the Linux voice-agent helper.' });
+        } else sendResponse(result || { success: false, error: 'The Linux helper did not respond.' });
+      });
+      return true;
+    } catch (error) {
+      sendResponse({ success: false, setupRequired: true, error: 'The Linux voice-agent helper is unavailable.' });
+      return false;
+    }
+  }
   if (request.action === 'RECORD_STUDY_HISTORY' || request.action === 'CLEAR_STUDY_HISTORY') {
     const allowed = request.action === 'CLEAR_STUDY_HISTORY' ? isOptionsExtensionSender(sender) : isTrustedExtensionSender(sender);
     if (!allowed) { sendResponse({success: false, error: 'Untrusted history request'}); return false; }

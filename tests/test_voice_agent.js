@@ -78,6 +78,7 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
     linguaplay_voice_agent_autostart: false
   };
   const createdSockets = [];
+  const modelRequests = [];
 
   class FakeWebSocket {
     static OPEN = 1;
@@ -143,7 +144,11 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
         getURL: p => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${p}`,
         onInstalled: { addListener() {} },
         onMessage: { addListener(cb) { onMessageCb = cb; } },
-        onConnect: { addListener(cb) { onConnectCb = cb; } }
+        onConnect: { addListener(cb) { onConnectCb = cb; } },
+        sendNativeMessage(host, message, callback) {
+          modelRequests.push([host, message.action]);
+          callback({ success: true });
+        }
       }
     }
   };
@@ -151,6 +156,16 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
   vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), sandbox);
   assert.equal(typeof onMessageCb, 'function');
   assert.equal(typeof onConnectCb, 'function');
+
+  const modelSender = { id: sandbox.chrome.runtime.id, url: sandbox.chrome.runtime.getURL('options.html'), frameId: 0 };
+  const installModel = { action: 'INSTALL_VOICE_MODEL' };
+  const sendModel = (request, sender) => new Promise(resolve => onMessageCb(request, sender, resolve));
+  assert.equal((await sendModel(installModel, { ...modelSender, url: 'https://www.youtube.com/watch?v=abc' })).success, false);
+  assert.equal((await sendModel(installModel, { ...modelSender, frameId: 1 })).success, false);
+  assert.equal((await sendModel({ ...installModel, model: '/tmp/custom.gguf' }, modelSender)).success, false);
+  assert.deepEqual(modelRequests, []);
+  assert.equal((await sendModel(installModel, modelSender)).success, true);
+  assert.deepEqual(modelRequests, [['com.linguaplay.server', 'install_voice_model']]);
 
   // 1. Untrusted sender rejected on TEST_VOICE_AGENT
   const untrusted = await new Promise(resolve => {

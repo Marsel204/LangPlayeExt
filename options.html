@@ -188,6 +188,17 @@
               <input type="checkbox" id="voice-agent-autostart">
               <span>Start local voice agent on demand<small>Requires installing the Linux launcher with <code>--voice-agent</code>.</small></span>
             </label>
+            <div class="field">
+              <h3>Fine-tuned local model</h3>
+              <p class="help-text">Qwen3 4B for Japanese tutoring and vocabulary commands. Linux · 2.50 GB download.</p>
+              <div class="router-startup-actions">
+                <button id="voice-model-install" class="btn-secondary" type="button" hidden>Download model</button>
+                <button id="voice-model-select" class="btn-secondary" type="button" hidden>Use local model</button>
+                <button id="voice-model-restore" class="btn-text" type="button" hidden>Restore launcher backend</button>
+                <a href="https://github.com/Marsel204/LangPlayeExt/blob/main/docs/live-voice-agent.md#use-linguaplays-fine-tuned-voice-model-on-linux" target="_blank" rel="noopener noreferrer">Linux setup</a>
+              </div>
+              <p id="voice-model-status" class="help-text" role="status" aria-live="polite">Checking the Linux helper…</p>
+            </div>
           </fieldset>
         </div>
       </section>

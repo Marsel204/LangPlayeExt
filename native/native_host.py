@@ -106,12 +106,14 @@ def is_agent_ready(port):
         return False
 
 
-def ensure_voice_agent(config):
+def ensure_voice_agent(config, config_path=None):
     port = config.get('agent_port', 8787)
     state = Path(config['state_dir'])
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state / f'agent-{port}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if config_path is not None:
+            config = json.loads(config_path.read_text())
         if is_agent_ready(port):
             return {'success': True, 'started': False}
         with socket.socket() as probe:
@@ -129,7 +131,15 @@ def ensure_voice_agent(config):
         cmd = [python_path, '-u', str(service_path), '--host', '127.0.0.1', '--port', str(port)]
         local_llm = config.get('agent_local_llm')
         if local_llm:
-            cmd += ['--local-model', local_llm['model'], '--llama-server', local_llm['executable'],
+            executable = local_llm['executable']
+            if local_llm.get('profile') == 'tuned':
+                from voice_model_setup import installed_llama, model_installed
+                if not model_installed(Path(local_llm['model']), state / 'voice-model-verified.txt'):
+                    raise RuntimeError('The local model needs verification. Use Download model in Settings.')
+                executable = installed_llama(config)
+                if not executable:
+                    raise RuntimeError('llama-server is unavailable. Install it and update the Linux helper.')
+            cmd += ['--local-model', local_llm['model'], '--llama-server', executable,
                     '--llama-port', str(local_llm['port'])]
         else:
             if config.get('agent_llm_url'):
@@ -167,7 +177,8 @@ def ensure_voice_agent(config):
 
 def main():
     try:
-        config = json.loads(Path(__file__).with_name('config.json').read_text())
+        config_path = Path(__file__).with_name('config.json')
+        config = json.loads(config_path.read_text())
         origin = sys.argv[1].rstrip('/') + '/' if len(sys.argv) > 1 else ''
         if origin not in config['allowed_origins']:
             raise ValueError('This extension is not allowed to start the local server')
@@ -177,8 +188,13 @@ def main():
         if isinstance(message, dict) and set(message) == {'action'} and message['action'] in {'router_startup_status', 'enable_router_startup', 'disable_router_startup', 'start_router'}:
             from router_autostart import startup_status, enable_autostart, disable_autostart, start_router
             result = {'router_startup_status': startup_status, 'enable_router_startup': lambda: enable_autostart(config.get('router_runtime_path', config.get('runtime_path'))), 'disable_router_startup': disable_autostart, 'start_router': start_router}[message['action']]()
+        elif isinstance(message, dict) and set(message) == {'action'} and message['action'] in {
+            'voice_model_status', 'install_voice_model', 'select_voice_model', 'restore_voice_model',
+        }:
+            from voice_model_setup import manage_model
+            result = manage_model(config_path, message['action'], agent_running=is_agent_ready)
         elif isinstance(message, dict) and set(message) == {'action', 'port'} and message.get('action') == 'ensure_voice_agent' and type(message.get('port')) is int and message['port'] == config.get('agent_port', 8787):
-            result = ensure_voice_agent(config)
+            result = ensure_voice_agent(config, config_path)
         elif not isinstance(message, dict) or set(message) != {'action', 'port'} or message.get('action') != 'ensure_server' or type(message.get('port')) is not int or message['port'] != config['port']:
             raise ValueError('Invalid startup request or port does not match the installed launcher')
         else:

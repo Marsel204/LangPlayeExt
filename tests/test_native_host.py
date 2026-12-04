@@ -1,5 +1,6 @@
 """Real process/protocol tests, isolated from user profiles and server files."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('native_host', ROOT / 'native/native_host.py')
@@ -43,10 +45,11 @@ class NativeHostTests(unittest.TestCase):
                     pass
         self.temp.cleanup()
 
-    def request(self, message=None, origin=f'chrome-extension://{EXTENSION}/'):
+    def request(self, message=None, origin=f'chrome-extension://{EXTENSION}/', *, home=None):
         data = io.BytesIO()
         host.write_message(data, message or {'action': 'ensure_server', 'port': self.port})
-        result = subprocess.run([str(self.directory / 'native/launch-server'), origin], input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True)
+        env = {**os.environ, 'HOME': str(home)} if home else None
+        result = subprocess.run([str(self.directory / 'native/launch-server'), origin], input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True, env=env)
         self.assertEqual(result.stderr, b'')
         return host.read_message(io.BytesIO(result.stdout))
 
@@ -75,6 +78,118 @@ class NativeHostTests(unittest.TestCase):
         for message in [{'action': 'start_router', 'port': self.port}, {'action': 'start_router', 'command': 'other'}]:
             self.assertFalse(self.request(message)['success'])
         self.assertFalse(self.request({'action': 'start_router'}, origin='chrome-extension://other/')['success'])
+
+    def test_installs_verified_voice_model_and_restores_previous_launcher_backend(self):
+        with socket.socket() as service, socket.socket() as agent:
+            service.bind(('127.0.0.1', 0))
+            service.listen()
+            agent.bind(('127.0.0.1', 0))
+            agent_port = agent.getsockname()[1]
+            agent.close()
+            self.check_voice_model_setup(service.getsockname()[1], agent_port)
+
+    def check_voice_model_setup(self, occupied, agent_port):
+        base = self.directory
+        config_path = base / 'native/config.json'
+        config = json.loads(config_path.read_text())
+        previous = {'model': '/another.gguf', 'executable': sys.executable, 'port': occupied}
+        config.update(agent_service_path=str(base / 'native/voice_agent_service.py'), agent_local_llm=previous,
+                      agent_port=agent_port)
+        config_path.write_text(json.dumps(config))
+        payload = b'GGUF synthetic download fixture'
+        (base / 'linguaplay-q4_k_m.gguf.part1').write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        downloader = base / 'native/download_voice_model.py'
+        source = downloader.read_text() + (
+            f'\nRELEASE = {base.as_uri()!r}\n'
+            f"PARTS = (('part1', {len(payload)}, {digest!r}),)\n"
+            f'MODEL_SHA256 = {digest!r}\n'
+        )
+        downloader.write_text(source)
+
+        def send(action, **fields):
+            return self.request({'action': action, **fields}, home=base)
+
+        self.assertFalse(send('install_voice_model', path='/arbitrary')['success'])
+        self.assertFalse(send('select_voice_model')['success'])
+        def install():
+            self.assertTrue(send('install_voice_model')['downloading'])
+            for _ in range(100):
+                status = send('voice_model_status')
+                if not status['downloading']:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(status['installed'], status)
+
+        install()
+        model = base / '.local/share/linguaplay/models/linguaplay-q4_k_m.gguf'
+        self.assertEqual(model.read_bytes(), payload)
+        self.assertTrue(send('select_voice_model')['selected'])
+        chosen = json.loads(config_path.read_text())['agent_local_llm']
+        self.assertEqual(chosen['profile'], 'tuned')
+        self.assertEqual(chosen['previous'], previous)
+        self.assertNotEqual(chosen['port'], occupied)
+        old_stat = model.stat()
+        replacement = model.with_suffix('.replacement')
+        replacement.write_bytes(b'x' * len(payload))
+        os.utime(replacement, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        replacement.replace(model)
+        self.assertIn('needs verification', send('ensure_voice_agent', port=agent_port)['error'])
+        self.assertTrue(send('voice_model_status')['unverified'])
+        install()
+        self.assertEqual(model.read_bytes(), payload)
+        bin_dir = base / 'bin'
+        bin_dir.mkdir()
+        executable = bin_dir / 'llama-server'
+        marker = base / 'used-new-llama-path'
+        executable.write_text(f'#!/bin/sh\nprintf ok > "{marker}"\nexit 7\n')
+        executable.chmod(0o700)
+        current = json.loads(config_path.read_text())
+        current['agent_runtime_path'] = str(bin_dir)
+        current['agent_local_llm']['executable'] = str(base / 'missing-llama-server')
+        config_path.write_text(json.dumps(current))
+        self.assertTrue(send('voice_model_status')['llamaAvailable'])
+        self.assertFalse(send('ensure_voice_agent', port=agent_port)['success'])
+        self.assertEqual(marker.read_text(), 'ok')
+        self.assertFalse(send('restore_voice_model')['selected'])
+        self.assertEqual(json.loads(config_path.read_text())['agent_local_llm'], previous)
+
+    def test_voice_helper_update_refreshes_llama_search_path(self):
+        config_path = self.directory / 'native/config.json'
+        previous = json.loads(config_path.read_text())
+        bin_dir = self.directory / 'new-bin'
+        bin_dir.mkdir()
+        llama = bin_dir / 'llama-server'
+        llama.touch(mode=0o700)
+        subprocess.run([sys.executable, str(ROOT / 'native/install_host.py'), '--voice-agent', '--extension-id', EXTENSION,
+                        '--install-dir', str(self.directory / 'native'), '--user-data-dir', str(self.directory / 'browser')],
+                       env={**os.environ, 'PATH': str(bin_dir)}, check=True, stdout=subprocess.DEVNULL)
+        current = json.loads(config_path.read_text())
+        self.assertEqual(current['runtime_path'], previous['runtime_path'])
+        status = self.request({'action': 'voice_model_status'}, home=self.directory)
+        self.assertTrue(status['llamaAvailable'], status)
+
+    def test_download_does_not_certify_a_path_replaced_during_hashing(self):
+        spec = importlib.util.spec_from_file_location('download', ROOT / 'native/download_voice_model.py')
+        downloader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(downloader)
+        model = self.directory / 'model.gguf'
+        model.write_bytes(b'valid')
+        replacement = self.directory / 'replacement'
+        replacement.write_bytes(b'other')
+        info = model.stat()
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        original_digest = hashlib.file_digest
+
+        def swap_after_hash(stream, algorithm):
+            digest = original_digest(stream, algorithm)
+            replacement.replace(model)
+            return digest
+
+        with patch.object(downloader, 'MODEL_SHA256', hashlib.sha256(b'valid').hexdigest()):
+            with patch.object(hashlib, 'file_digest', swap_after_hash):
+                with self.assertRaisesRegex(ValueError, 'failed SHA-256'):
+                    downloader.download_model(model)
 
     def test_router_only_install_preserves_parser_and_adds_this_extension(self):
         config_path = self.directory / 'native/config.json'
