@@ -2,7 +2,9 @@
 // Run with: node tests/browser_voice_agent.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { chmod, mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -59,6 +61,8 @@ sys.modules['voice_agent_service'] = svc
 spec.loader.exec_module(svc)
 async def main():
     srv = svc.VoiceAgentServer(host='127.0.0.1', port=int(sys.argv[2]), llm_url=sys.argv[3], llm_model='test-cpu-sensei', enable_audio=False)
+    while not Path(sys.argv[4]).is_file():
+        await asyncio.sleep(0.05)
     await srv.start_async()
     loop = asyncio.get_running_loop()
     def read_stdin():
@@ -70,26 +74,15 @@ async def main():
     await srv.stop_async()
 asyncio.run(main())
 `;
-const agentProc = spawn('python3', [
+const startMarker = path.join(profile, 'start-voice-agent');
+const spawnAgent = () => spawn('python3', [
   '-u', '-c', agentRunner,
   path.join(root, 'native/voice_agent_service.py'),
   String(agentPort),
-  `http://127.0.0.1:${llmPort}/v1`
+  `http://127.0.0.1:${llmPort}/v1`,
+  startMarker,
 ], { stdio: ['pipe', 'pipe', 'pipe'] });
-
-async function waitAgentHealth() {
-  for (let i = 0; i < 60; i++) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${agentPort}/health`);
-      if (r.ok) {
-        const j = await r.json();
-        if (j.ok && j.service === 'linguaplay-voice-agent') return;
-      }
-    } catch {}
-    await delay(100);
-  }
-  throw new Error('voice_agent_service.py did not become healthy');
-}
+let agentProc = spawnAgent();
 
 const fixtureHtml = `<!doctype html><html><meta charset="utf-8"><title>Fixture Episode - Netflix</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#10151c;color:#ddd;font-family:system-ui}.watch-video{position:relative;width:100vw;height:100vh;background:#253640}.watch-video video{display:block;width:100%;height:100%;object-fit:contain}</style>
@@ -99,7 +92,6 @@ const assSub = '[Script Info]\nTitle: Fixture\n[Events]\nFormat: Layer, Start, E
 let browser;
 let ws;
 try {
-  await waitAgentHealth();
   browser = spawn(process.env.CHROMIUM_PATH || 'chromium', [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-background-networking',
     '--disable-dev-shm-usage', '--window-size=1440,900', '--remote-debugging-port=0',
@@ -169,12 +161,56 @@ try {
     throw new Error(`Timed out waiting for ${label}: ${JSON.stringify(last)}`);
   };
 
-  // Discover extension ID from service worker
+  // Chromium derives the ID of an unpacked extension from its path.
+  const extId = createHash('sha256').update(root).digest('hex').slice(0, 32)
+    .replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
   const worker = await until(async () => {
     const { targetInfos } = await rpc('Target.getTargets');
-    return targetInfos.find(t => t.type === 'service_worker' && t.url.endsWith('/background.js'));
+    return targetInfos.find(t => t.type === 'service_worker' && t.url === `chrome-extension://${extId}/background.js`);
   }, 'extension service worker');
-  const extId = new URL(worker.url).host;
+
+  // Keep a small native-host fixture in this isolated browser profile.
+  const hostBinary = path.join(profile, 'voice-model-fixture');
+  await writeFile(hostBinary, `#!/usr/bin/env python3
+import json, struct, sys, time
+import urllib.request
+from pathlib import Path
+stamp = Path(__file__).with_name('model-state.json')
+state = json.loads(stamp.read_text()) if stamp.exists() else dict(installed=False, selected=False, downloading=False)
+size = struct.unpack('=I', sys.stdin.buffer.read(4))[0]
+action = json.loads(sys.stdin.buffer.read(size))['action']
+failed = action == 'voice_model_status' and state.pop('fail_status_once', False)
+if failed:
+    pass
+elif action == 'install_voice_model':
+    state['downloading'] = True
+elif action == 'voice_model_status' and state['downloading']:
+    state.update(installed=True, downloading=False)
+elif action in ('select_voice_model', 'restore_voice_model'):
+    state['selected'] = action == 'select_voice_model'
+elif action == 'ensure_voice_agent':
+    assert state['selected']
+    stamp.with_name('start-voice-agent').touch()
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:${agentPort}/health', timeout=0.5):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise RuntimeError('Voice Agent did not start')
+stamp.write_text(json.dumps(state))
+reply = json.dumps(dict(state, success=not failed, error='Temporary status failure' if failed else '',
+                        port=${agentPort}, llamaAvailable=True)).encode()
+sys.stdout.buffer.write(struct.pack('=I', len(reply)) + reply)
+`);
+  await chmod(hostBinary, 0o700);
+  const hosts = path.join(profile, 'NativeMessagingHosts');
+  await mkdir(hosts, {recursive: true});
+  await writeFile(path.join(hosts, 'com.linguaplay.server.json'), JSON.stringify({
+    name: 'com.linguaplay.server', description: 'Voice menu test fixture', type: 'stdio',
+    path: hostBinary, allowed_origins: [`chrome-extension://${extId}/`],
+  }));
 
   // 3. Test Options UI: Test Agent + Save Settings + responsive layout check
   const { targetId: optTarget } = await rpc('Target.createTarget', { url: `chrome-extension://${extId}/options.html` });
@@ -182,22 +218,17 @@ try {
   await rpc('Runtime.enable', {}, optSession);
   await until(() => evaluate(optSession, 'document.readyState === "complete" && document.getElementById("settings-save-state")?.textContent === "No pending changes" && !!document.getElementById("voice-agent-url")'), 'options ready');
 
-  await evaluate(optSession, `(() => {
-    const url = document.getElementById('voice-agent-url');
-    url.value = 'http://127.0.0.1:${agentPort}';
-    url.dispatchEvent(new Event('input'));
-    document.getElementById('test-voice-agent-btn').click();
-  })()`);
-  let lastStatusText = '';
-  try {
-    await until(async () => {
-      lastStatusText = await evaluate(optSession, 'document.getElementById("voice-agent-status-text").textContent');
-      return lastStatusText.includes('Live Voice Agent is online');
-    }, 'Test Agent online status');
-  } catch (e) {
-    throw new Error(`${e.message} (statusText=${JSON.stringify(lastStatusText)})`);
-  }
-
+  await until(() => evaluate(optSession, '!document.getElementById("voice-model-install").hidden'), 'model download available');
+  await evaluate(optSession, 'document.getElementById("voice-model-install").click()');
+  await until(() => evaluate(optSession, 'document.getElementById("voice-model-status").textContent.includes("Downloading")'), 'model download visible');
+  await until(() => evaluate(optSession, '!document.getElementById("voice-model-select").hidden'), 'verified model available');
+  await evaluate(optSession, 'document.getElementById("voice-model-select").click()');
+  await until(() => evaluate(optSession, 'document.getElementById("voice-model-status").textContent.includes("Local model selected")'), 'model selected');
+  assert.deepEqual(await evaluate(optSession, `({
+    url: document.getElementById('voice-agent-url').value,
+    autoStart: document.getElementById('voice-agent-autostart').checked,
+    pending: document.getElementById('settings-save-state').textContent,
+  })`), {url: `http://127.0.0.1:${agentPort}`, autoStart: true, pending: 'Unsaved changes'});
   for (const width of [1440, 420]) {
     await rpc('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }, optSession);
     assert.equal(await evaluate(optSession, 'document.documentElement.scrollWidth <= innerWidth'), true, `Options must not overflow at ${width}px`);
@@ -206,6 +237,25 @@ try {
 
   await evaluate(optSession, 'document.getElementById("save-settings-btn").click()');
   await until(() => evaluate(optSession, 'document.getElementById("settings-save-state").textContent.includes("No pending changes")'), 'Settings saved');
+  assert.deepEqual(await evaluate(optSession, "chrome.storage.local.get(['linguaplay_voice_agent_url', 'linguaplay_voice_agent_autostart'])"), {
+    linguaplay_voice_agent_url: `http://127.0.0.1:${agentPort}`,
+    linguaplay_voice_agent_autostart: true,
+  });
+  const healthUrl = `http://127.0.0.1:${agentPort}/health`;
+  await assert.rejects(fetch(healthUrl), 'Agent stays off after saving Settings');
+  await evaluate(optSession, 'document.getElementById("test-voice-agent-btn").click()');
+  await until(async () => {
+    const status = await evaluate(optSession, 'document.getElementById("voice-agent-status-text").textContent');
+    assert.ok(!status.includes('Failed to fetch'), status);
+    return status.includes('test-cpu-sensei');
+  }, 'Test Agent starts the saved model');
+
+  // Start with the endpoint offline again to test the independent Live startup path.
+  const agentExited = once(agentProc, 'exit');
+  agentProc.stdin.end();
+  await agentExited;
+  await rm(startMarker);
+  agentProc = spawnAgent();
 
   // 4. Test Live Voice Agent on intercepted watch page
   const { targetId: watchTarget } = await rpc('Target.createTarget', { url: 'about:blank' });
@@ -232,6 +282,7 @@ try {
   await until(() => evaluate(watchSession, 'document.querySelectorAll(".linguaplay-yt-token").length > 0'), 'Japanese tokens rendered');
 
   // Click Live button -> connects through background.js WebSocket relay to native/voice_agent_service.py
+  await assert.rejects(fetch(healthUrl), 'Agent stays off before Live is clicked');
   await evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").click()');
   await until(() => evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").getAttribute("data-voice-state") === "listening"'), 'Live button connected & listening');
   await delay(150);
@@ -306,10 +357,20 @@ try {
   // Click Live again -> disconnects cleanly
   await evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").click()');
   await until(() => evaluate(watchSession, 'document.getElementById("linguaplay-voice-btn").getAttribute("data-voice-state") === "off"'), 'Live button disconnected');
+  await writeFile(path.join(profile, 'model-state.json'), JSON.stringify({
+    installed: false, selected: true, downloading: true, fail_status_once: true,
+  }));
+  await evaluate(optSession, 'document.getElementById("voice-model-restore").click()');
+  await until(() => evaluate(optSession, 'document.getElementById("voice-model-status").textContent.includes("Launcher backend restored")'), 'launcher backend restored');
+  await until(() => evaluate(optSession, 'document.getElementById("voice-model-status").textContent.includes("Temporary status failure")'), 'transient polling error');
+  await until(() => evaluate(optSession, 'document.getElementById("voice-model-status").textContent.includes("Model verified")'), 'download polling continued after restore');
+
 
   console.log(JSON.stringify({
     ok: true,
     optionsTestAgent: true,
+    menuInstallsAndSelectsModel: true,
+    liveStartsSelectedBackend: true,
     watchLiveConnect: true,
     fastPathSpeedControl: true,
     groundedTutorTurnInDrawer: true,

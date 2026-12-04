@@ -307,10 +307,22 @@ export async function checkSubtitleVisibility({ root, evaluate, rpc, sessionId, 
   assert.equal(current.expanded, 'true');
   assert.equal(current.panelAboveBar, true);
   assert.equal(current.panelInside, true);
-  const compactToolbar = () => evaluate('(()=>{const bar=document.getElementById("linguaplay-yt-bar");const rect=bar.getBoundingClientRect();return {width:rect.width,height:rect.height,visibleChildren:Array.from(bar.children).filter(el=>getComputedStyle(el).display!=="none").length}})()');
-  let compact = await compactToolbar();
-  assert.ok(compact.width <= 320 && compact.height <= 48,JSON.stringify(compact));
-  assert.equal(compact.visibleChildren,5,'Only power, reading, subtitles, more and close occupy the main row');
+  const checkCompactToolbar = async () => {
+    const compact = await evaluate(`(() => {
+      const bar = document.getElementById('linguaplay-yt-bar');
+      const {width, height} = bar.getBoundingClientRect();
+      const controls = Array.from(bar.children)
+        .filter(control => getComputedStyle(control).display !== 'none')
+        .map(control => control.id);
+      return {width, height, controls};
+    })()`);
+    assert.ok(compact.width <= 360 && compact.height <= 48, JSON.stringify(compact));
+    assert.deepEqual(compact.controls, [
+      'linguaplay-bar-logo', 'linguaplay-reading-mode', 'linguaplay-jimaku-btn',
+      'linguaplay-voice-btn', 'linguaplay-more-menu', 'linguaplay-collapse-btn',
+    ]);
+  };
+  await checkCompactToolbar();
   await evaluate('document.getElementById("linguaplay-reading-mode").value="romaji";document.getElementById("linguaplay-reading-mode").dispatchEvent(new Event("change"))');
   assert.match(await evaluate('document.querySelector(".linguaplay-token-reading").textContent'),/^[a-z]/i);
   await evaluate('document.getElementById("linguaplay-reading-mode").value="hidden";document.getElementById("linguaplay-reading-mode").dispatchEvent(new Event("change"))');
@@ -336,8 +348,7 @@ export async function checkSubtitleVisibility({ root, evaluate, rpc, sessionId, 
   assert.equal(current.panelInside, true);
   assert.equal(current.panelOverflow, false);
   assert.equal(current.panelAboveBar, true);
-  compact = await compactToolbar();
-  assert.ok(compact.width <= 320 && compact.height <= 48,JSON.stringify(compact));
+  await checkCompactToolbar();
   if (process.env.VISIBILITY_PANEL_SCREENSHOT_PATH) {
     const screenshot = await rpc('Page.captureScreenshot', {format:'png'},sessionId);
     await writeFile(process.env.VISIBILITY_PANEL_SCREENSHOT_PATH.replace(/\.png$/, '-narrow.png'),Buffer.from(screenshot.data,'base64'));

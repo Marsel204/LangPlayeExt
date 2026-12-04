@@ -78,6 +78,7 @@ def main():
         'agent_port': args.agent_port if args.voice_agent else existing.get('agent_port', 8787),
         'agent_service_path': str(install_dir / 'voice_agent_service.py') if args.voice_agent else existing.get('agent_service_path'),
         'agent_python_path': str(args.agent_python.expanduser()) if args.agent_python else existing.get('agent_python_path', sys.executable if args.voice_agent else None),
+        'agent_runtime_path': os.environ.get('PATH', os.defpath) if args.voice_agent else existing.get('agent_runtime_path'),
         'agent_models_dir': str(args.agent_models_dir.expanduser().resolve()) if args.agent_models_dir else existing.get('agent_models_dir'),
         'agent_llm_url': args.agent_llm_url or existing.get('agent_llm_url'),
         'agent_llm_model': args.agent_llm_model or existing.get('agent_llm_model'),
@@ -89,9 +90,10 @@ def main():
     config_path.chmod(0o600)
     shutil.copyfile(Path(__file__).with_name('native_host.py'), install_dir / 'native_host.py')
     shutil.copyfile(Path(__file__).with_name('router_autostart.py'), install_dir / 'router_autostart.py')
-    agent_src = Path(__file__).with_name('voice_agent_service.py')
-    if agent_src.is_file():
-        shutil.copyfile(agent_src, install_dir / 'voice_agent_service.py')
+    for filename in ('voice_agent_service.py', 'download_voice_model.py', 'voice_model_setup.py'):
+        source = Path(__file__).with_name(filename)
+        if source.is_file():
+            shutil.copyfile(source, install_dir / filename)
     wrapper = install_dir / 'launch-server'
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(install_dir / "native_host.py"))} "$@"\n')
     wrapper.chmod(0o700)
