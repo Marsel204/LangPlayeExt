@@ -1558,15 +1558,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         if (!isTrustedExtensionSender(sender)) throw new Error('Untrusted voice agent request');
-        const config = await localStorageCall('get', ['linguaplay_voice_agent_url']);
-        const rawUrl = (isOptionsExtensionSender(sender) && typeof request.url === 'string' && request.url.trim())
-          ? request.url.trim()
-          : (config.linguaplay_voice_agent_url || 'http://127.0.0.1:8787');
+        const config = await localStorageCall('get', ['linguaplay_voice_agent_url', 'linguaplay_voice_agent_autostart']);
+        const fromOptions = isOptionsExtensionSender(sender);
+        const savedUrl = config.linguaplay_voice_agent_url || VOICE_AGENT_DEFAULT_URL;
+        const rawUrl = (fromOptions && typeof request.url === 'string' && request.url.trim())
+          ? request.url.trim() : savedUrl;
         const endpoint = parseVoiceAgentEndpoint(rawUrl);
         if (!endpoint.isLoopback && !await chrome.permissions.contains({ origins: [endpoint.origin] })) {
           throw new Error('Allow access to this endpoint by saving it in Extension Settings');
         }
-        const info = await checkVoiceAgentHealth(endpoint.healthUrl);
+        let info;
+        try {
+          info = await checkVoiceAgentHealth(endpoint.healthUrl);
+        } catch (error) {
+          if (!fromOptions || sender.frameId !== 0 || !endpoint.isLoopback ||
+              config.linguaplay_voice_agent_autostart !== true ||
+              endpoint.healthUrl !== parseVoiceAgentEndpoint(savedUrl).healthUrl) throw error;
+          const launch = await startLocalVoiceAgent(endpoint);
+          if (!launch.success) throw new Error(launch.error || 'Could not start the Live Voice Agent');
+          info = await checkVoiceAgentHealth(endpoint.healthUrl);
+        }
         sendResponse({ success: true, ...info });
       } catch (error) {
         sendResponse({ success: false, error: error.message });
@@ -1999,7 +2010,7 @@ async function fetchKugouLyrics(keyword, duration = 0) {
 });
 
 const VOICE_AGENT_DEFAULT_URL = 'http://127.0.0.1:8787';
-let voiceAgentStartPromise = null;
+const voiceAgentStarts = new Map();
 
 function parseVoiceAgentEndpoint(raw) {
   let parsed;
@@ -2049,8 +2060,12 @@ async function ensureLocalVoiceAgent() {
   if (config.linguaplay_voice_agent_autostart !== true || !endpoint.isLoopback) {
     return { success: false, started: false, error: `Live Voice Agent is not running at ${endpoint.httpBase}` };
   }
-  if (!voiceAgentStartPromise) {
-    voiceAgentStartPromise = new Promise(resolve => {
+  return startLocalVoiceAgent(endpoint);
+}
+
+function startLocalVoiceAgent(endpoint) {
+  if (!voiceAgentStarts.has(endpoint.port)) {
+    const start = new Promise(resolve => {
       try {
         chrome.runtime.sendNativeMessage('com.linguaplay.server', { action: 'ensure_voice_agent', port: endpoint.port }, result => {
           const error = chrome.runtime.lastError;
@@ -2063,9 +2078,10 @@ async function ensureLocalVoiceAgent() {
       } catch (error) {
         resolve({ success: false, error: error.message });
       }
-    }).finally(() => { voiceAgentStartPromise = null; });
+    }).finally(() => { voiceAgentStarts.delete(endpoint.port); });
+    voiceAgentStarts.set(endpoint.port, start);
   }
-  return voiceAgentStartPromise;
+  return voiceAgentStarts.get(endpoint.port);
 }
 
 if (chrome.runtime?.onConnect?.addListener) {

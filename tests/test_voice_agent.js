@@ -79,6 +79,9 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
   };
   const createdSockets = [];
   const modelRequests = [];
+  const agentStarts = [];
+  let agentOnline = true;
+  let agentModel = 'qwen3-1.7b';
 
   class FakeWebSocket {
     static OPEN = 1;
@@ -118,11 +121,14 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
     clearTimeout,
     setInterval,
     clearInterval,
-    fetch: async (url) => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true, service: 'linguaplay-voice-agent', state: 'listening', audio: true, llmModel: 'qwen3-1.7b' })
-    }),
+    fetch: async () => {
+      if (!agentOnline) throw new Error('Agent is offline');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, service: 'linguaplay-voice-agent', state: 'listening', audio: true, llmModel: agentModel })
+      };
+    },
     chrome: {
       action: { onClicked: { addListener() {} } },
       permissions: { contains: async () => false },
@@ -146,7 +152,13 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
         onMessage: { addListener(cb) { onMessageCb = cb; } },
         onConnect: { addListener(cb) { onConnectCb = cb; } },
         sendNativeMessage(host, message, callback) {
-          modelRequests.push([host, message.action]);
+          if (message.action === 'ensure_voice_agent') {
+            agentStarts.push([host, message.port]);
+            agentOnline = true;
+            agentModel = 'linguaplay-voice-q4-k-m';
+          } else {
+            modelRequests.push([host, message.action]);
+          }
           callback({ success: true });
         }
       }
@@ -188,6 +200,23 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
     });
     assert.equal(res.success, false, badUrl);
   }
+
+  agentOnline = false;
+  const testAgent = (sender, url = storageState.linguaplay_voice_agent_url) =>
+    new Promise(resolve => onMessageCb({ action: 'TEST_VOICE_AGENT', url }, sender, resolve));
+  assert.equal((await testAgent(modelSender)).success, false);
+  storageState.linguaplay_voice_agent_autostart = true;
+  assert.equal((await testAgent(modelSender, 'http://127.0.0.1:8788')).success, false);
+  assert.equal((await testAgent({ ...modelSender, frameId: 1 })).success, false);
+  assert.equal((await testAgent({ ...modelSender, url: 'https://www.youtube.com/watch?v=abc' })).success, false);
+  assert.deepEqual(agentStarts, []);
+  const concurrentTests = await Promise.all([testAgent(modelSender), testAgent(modelSender)]);
+  for (const startedAgent of concurrentTests) {
+    assert.equal(startedAgent.success, true);
+    assert.equal(startedAgent.llmModel, 'linguaplay-voice-q4-k-m');
+  }
+  assert.equal((await testAgent(modelSender)).success, true);
+  assert.deepEqual(agentStarts, [['com.linguaplay.server', 8787]]);
 
   // 3. Untrusted port is immediately disconnected
   let badDisconnected = false;

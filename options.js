@@ -816,6 +816,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Test the optional Live Voice Agent
   if (testVoiceAgentBtn && voiceAgentStatusText) {
     testVoiceAgentBtn.addEventListener('click', async () => {
+      testVoiceAgentBtn.disabled = true;
       voiceAgentStatusText.textContent = 'Testing Live Voice Agent…';
       voiceAgentStatusText.style.color = 'var(--status-info)';
       const url = voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787';
@@ -833,8 +834,10 @@ document.addEventListener('DOMContentLoaded', () => {
         voiceAgentStatusText.textContent = `Live Voice Agent is online (${mode}${modelInfo}).`;
         voiceAgentStatusText.style.color = 'var(--status-success)';
       } catch (error) {
-        voiceAgentStatusText.textContent = `${error.message}. Start native/voice_agent_service.py and retry.`;
+        voiceAgentStatusText.textContent = error.message;
         voiceAgentStatusText.style.color = 'var(--status-error)';
+      } finally {
+        testVoiceAgentBtn.disabled = false;
       }
     });
   }
@@ -876,8 +879,8 @@ document.addEventListener('DOMContentLoaded', () => {
           voiceAgentAutoStart.checked = true;
           formChanged();
           voiceModelStatus.textContent = result.restartRequired
-            ? 'Local model selected. Restart the running Voice Agent, then save Settings.'
-            : 'Local model selected. Save Settings, then toggle Live in the player.';
+            ? 'Local model selected. Save Settings, stop the running agent, then click Test Agent.'
+            : 'Local model selected. Save Settings, then click Test Agent or toggle Live in the player.';
         } else if (action === 'RESTORE_VOICE_MODEL') {
           voiceModelStatus.textContent = result.restartRequired
             ? 'Launcher backend restored. Restart the running Voice Agent to apply it.'

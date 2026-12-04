@@ -20,7 +20,7 @@ The optional [LinguaPlay Qwen3 4B voice model](https://github.com/Marsel204/Lang
 
 Install a `llama-server` build with Jinja tool calling and make it available on your terminal's PATH. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Install or update the [Linux on-demand launcher](#4-optional-linux-on-demand-launcher) once, then reload the extension.
 
-Open **Settings → AI tutor → Live voice agent → Fine-tuned local model** and click **Download model**. The launcher verifies both release parts and the assembled GGUF with SHA-256. Once it finishes, click **Use local model**, save Settings, and toggle **Live** in the video player. **Restore launcher backend** brings back the previous native backend and keeps the downloaded model available.
+Open **Settings → AI tutor → Live voice agent → Fine-tuned local model** and click **Download model**. The launcher verifies both release parts and the assembled GGUF with SHA-256. Once it finishes, click **Use local model** and **Save Settings**, then click **Test Agent** to start it and confirm the model name. Toggle **Live** in the video player to use it. **Restore launcher backend** brings back the previous native backend and keeps the downloaded model available.
 
 The launcher applies a changed backend on the next Voice Agent start. Restart a Voice Agent that is already running. Update the Linux helper after adding `llama-server` to your PATH so the launcher can find it.
 
@@ -38,7 +38,7 @@ python3 native/install_host.py \
   --extension-id YOUR_EXTENSION_ID
 ```
 
-Reload the extension. In **Settings → AI tutor → Live voice agent**, set the URL to `http://127.0.0.1:8787`, enable on-demand startup, and click **Test Agent**. The launcher starts the Voice Agent and its authenticated llama-server on loopback. The status should report `linguaplay-voice-q4-k-m`. Then toggle **Live** in the player.
+Reload the extension. In **Settings → AI tutor → Live voice agent**, set the URL to `http://127.0.0.1:8787`, enable on-demand startup, and save Settings. Click **Test Agent**. The launcher starts the Voice Agent and its authenticated llama-server on loopback. The status should report `linguaplay-voice-q4-k-m`. Then toggle **Live** in the player.
 
 If another Voice Agent is running on the same port, stop it before switching. You can also use a separate `--agent-port` and update the extension URL to match. Use `--agent-llama-port` if port 8081 is occupied. To return to a separately managed backend, rerun the installer with `--voice-agent --agent-llm-url YOUR_URL --agent-llm-model YOUR_MODEL` and the same extension ID, then restart the Voice Agent.
 
