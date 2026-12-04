@@ -284,6 +284,102 @@ class VoiceAgentUnitTests(unittest.TestCase):
             'That phrase means "fill in the blanks".', 'Here, 勉強 means study.', 'Make more.',
         ])
 
+    def test_strips_single_word_parenthetical_kana_and_inline_romaji_echoes(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(
+            {'choices': [{'delta': {'content': text}}]}
+            for text in (
+                '昨日 (きのう) means yesterday. ',
+                '彼女 (kanojo) and ます (masu) and に (ni) and 乗り (noru) are common. ',
+                'いいえ (no) and 家 (home) and 出す (to submit) keep English glosses. ',
+                'ことは koto wa means the thing. ',
+                'そんな is sonna meaning such. ',
+                'Then say 本当に as honnito for emphasis. ',
+                'Ni, に, marks the person. ',
+                'Aete, 会えて, is the te-form. ',
+                'No, 食べない means do not eat. ',
+                'Romaji: furisou vs fururasai',
+            )
+        )
+        session = svc.TutorSession(llm)
+        session.update_context({
+            'sentence': '昨日ケーキを全部食べてしまった。',
+            'sentenceRomaji': 'kinou keeki o zenbu tabete shimatta',
+        })
+        spoken = []
+        response = session.run_turn('Explain this sentence.', on_clause=spoken.append)
+        self.assertEqual(spoken, [
+            '昨日 means yesterday.',
+            '彼女 and ます and に and 乗り are common.',
+            'いいえ (no) and 家 (home) and 出す (to submit) keep English glosses.',
+            'ことは means the thing.',
+            'そんな, meaning such.',
+            'Then say 本当に for emphasis.',
+            'に marks the person.',
+            '会えて is the te-form.',
+            'No, 食べない means do not eat.',
+        ])
+        self.assertIn('Romaji: furisou vs fururasai', response.assistant)
+
+    def test_converts_stray_inline_romaji_in_english_prose_to_hiragana_for_japanese_tts(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(
+            {'choices': [{'delta': {'content': text}}]}
+            for text in (
+                'Kinou means yesterday. ',
+                'The verb shimau shows completion. ',
+                'The suffix nakereba naranai adds obligation. ',
+                'The word matte is the te-form of matu. ',
+                'Sonna = such. ',
+                'It changes to aete because the speaker is glad. ',
+                'The word make is English and stays English.',
+            )
+        )
+        session = svc.TutorSession(llm)
+        session.update_context({
+            'sentence': '彼女に会えてよかった。',
+            'sentenceRomaji': 'kanojo ni aete yokatta',
+        })
+        spoken = []
+        response = session.run_turn('Break down this grammar.', on_clause=spoken.append)
+        self.assertEqual(spoken, [
+            'きのう means yesterday.',
+            'The verb しまう shows completion.',
+            'The suffix なければ ならない adds obligation.',
+            'The word まって is the te-form of まつ.',
+            'そんな means such.',
+            'It changes to あえて because the speaker is glad.',
+            'The word make is English and stays English.',
+        ])
+        self.assertIn('Kinou means yesterday.', response.assistant)
+
+    def test_keeps_distinct_contrasted_phrases_and_new_example_sentences(self):
+        llm = Mock()
+        llm.stream_chat.return_value = iter(
+            {'choices': [{'delta': {'content': text}}]}
+            for text in (
+                '降りそう means it looks like rain. ',
+                '降るらしい means people say it will rain. ',
+                '降りそう shows your own guess. ',
+                '降るらしい shows a rumor. ',
+                'For example, せっかく旅行したのに雨だった。',
+            )
+        )
+        session = svc.TutorSession(llm)
+        session.update_context({
+            'sentence': 'せっかく来たのに休みだった。',
+            'selectedPhrase': 'せっかく',
+        })
+        spoken = []
+        session.run_turn('Compare these.', on_clause=spoken.append)
+        self.assertEqual(spoken, [
+            '降りそう means it looks like rain.',
+            '降るらしい means people say it will rain.',
+            '降りそう shows your own guess.',
+            '降るらしい shows a rumor.',
+            'For example, せっかく旅行したのに雨だった。',
+        ])
+
     def test_grounded_context_and_stt_prompt(self):
         ctx = svc.normalize_context({
             'sentence': '昨日ケーキを全部食べてしまった。',
@@ -299,6 +395,11 @@ class VoiceAgentUnitTests(unittest.TestCase):
         self.assertIn('食べてしまった', grounded)
         self.assertIn('たべてしまった', grounded)
         self.assertIn('N4 〜てしまう', grounded)
+        self.assertNotIn('tabete shimatta', grounded)
+        self.assertNotIn('kinou keeki', grounded)
+        grounded_romaji = svc.build_grounded_context(ctx, include_romaji=True)
+        self.assertIn('tabete shimatta', grounded_romaji)
+        self.assertIn('kinou keeki', grounded_romaji)
         prompt = svc.build_stt_prompt(ctx)
         self.assertIn('tabete shimatta', prompt)
         self.assertLessEqual(len(prompt), 220)
