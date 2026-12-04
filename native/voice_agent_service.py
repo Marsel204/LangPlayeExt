@@ -44,12 +44,13 @@ SYSTEM_PROMPT = (
     "You are LinguaPlay Sensei, a fast real-time Japanese voice tutor inside a video player. "
     "Speak in short English sentences with no markdown, bullet points, asterisks, or emojis. "
     "Start with a short first clause under 8 words so speech begins immediately. "
-    "Trust the grounded subtitle, kana reading, romaji, dictionary gloss, and grammar metadata provided in the context. "
+    "Trust the grounded subtitle, kana reading, dictionary gloss, and grammar metadata provided in the context. "
     "For a whole-sentence explanation, translate the Line first, then explain its key words and grammar. "
     "If a Selected phrase is provided, treat it as the subject of brief questions unless the user asks about another part or the whole line. "
-    "Your answer is read aloud by Japanese and English voices. Write each Japanese example once, in Japanese script, even when asked to read it aloud. "
-    "The application can read the selected Japanese aloud. Keep every Japanese term in Japanese script, including individual parts of a phrase. "
-    "If asked for romaji, put it in a separate final sentence starting with 'Romaji:' for the transcript. "
+    "Your reply is read aloud by separate English and Japanese voices. "
+    "Write every Japanese word, particle, verb stem, and grammar form in Japanese script (kanji, hiragana, or katakana), such as 昨日, 食べる, は, に, しまう. "
+    "Never spell Japanese words in Latin letters, and do not add parenthetical readings unless asked. "
+    "Never say you cannot read aloud or speak audio; the app reads Japanese aloud for you. "
     "Use Prev and Next only as context unless the user asks about them. "
     "If the user refers to a subtitle you do not have, ask them to select it. "
     "For meaning, grammar, nuance, or reading questions, answer directly without tools."
@@ -202,11 +203,26 @@ _JAPANESE_WORD = rf"[0-9０-９]*{_JAPANESE_CHAR}+"
 _JAPANESE_SPEECH_RE = re.compile(
     rf"({_JAPANESE_WORD}(?:[、。！？…「」『』（）\s]+{_JAPANESE_WORD})*[、。！？…]*)"
 )
-_READING_AFTER_JAPANESE_RE = re.compile(rf"({_JAPANESE_CHAR}[、。！？…「」『』\"'”’\s]*)[（(]([^()（）]+)[)）]")
+_READING_AFTER_JAPANESE_RE = re.compile(
+    rf"(?P<jp>{_JAPANESE_WORD}(?:[、。！？…「」『』\s]*{_JAPANESE_WORD})*)"
+    r"(?P<sep>[、。！？…「」『』\"'”’\s]*)[（(](?P<note>[^()（）]+)[)）]"
+)
+_ECHO_AFTER_JAPANESE_RE = re.compile(
+    rf"(?P<jp>{_JAPANESE_WORD}(?:[、。！？…「」『』\s]*{_JAPANESE_WORD})*)"
+    r"(?:\s+(?P<link>is|as|pronounced(?:\s+as)?|read(?:\s+as)?))?\s+"
+    r"(?P<romaji>[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+(?:\s+[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+){0,5}?)"
+    r"(?=\s+(?:means?|meaning|is|are|marks?|shows?|adds?|indicates?|expresses?|comes?|translates?|refers?|equals?|for|to|in|when|with|or|and)\b|\s*[=,:;.!?]|$)",
+    re.IGNORECASE,
+)
+_ROMAJI_BEFORE_JAPANESE_RE = re.compile(
+    r"(?:^|(?<=\s))(?P<romaji>[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+(?:\s+[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+){0,4})"
+    rf"\s*,\s*(?P<jp>{_JAPANESE_WORD}(?:[、。！？…「」『』\s]*{_JAPANESE_WORD})*)(?P<trail>\s*,)?",
+    re.IGNORECASE,
+)
 _READING_LINE_RE = re.compile(
-    r"^(?:(?:the\s+)?(?:romaji|rōmaji|romanization|reading|kana)(?:\s+(?:for|of)\s+[^:.!?]+?)?"
-    r"(?:\s*[:：]\s*|\s+is\s+)|in\s+(?:romaji|rōmaji)[,:]\s*|"
-    r"(?:it|this|the word|the phrase)\s+is pronounced\s+|kana\s+reads\s+)(.+)$",
+    r"^(?:(?:the\s+)?(?:romaji|rōmaji|romanization|reading|kana(?:\s+reading)?)(?:\s+(?:for|of)\s+[^:.!?]+?)?"
+    r"(?:\s*[:：]\s*|\s+is\s+)|in\s+(?:romaji|rōmaji|romanization)[,:]\s*|"
+    r"(?:it|this|the word|the phrase|that)\s+is\s+pronounced\s+|kana\s+reads\s+)(.+)$",
     re.IGNORECASE,
 )
 _QUOTED_READING_RE = re.compile(
@@ -217,12 +233,96 @@ _QUOTED_READING_RE = re.compile(
 )
 _JAPANESE_REFERENCE_RE = re.compile(r"\b(?:the|this|that)\s+(?:phrase|word|sentence|line|expression)\s*$", re.IGNORECASE)
 _READING_GLOSS_RE = re.compile(r"^([\w\s’'-]+?)\s+(means\b.+|translates\s+to\b.+)", re.IGNORECASE)
-_ROMAJI_WORD_RE = re.compile(r"(?:(?:sh|ch|ts|[kgnhbpmr]y|[bdfghjkmnprstvwz])?[aiueo]|n'?|([bcdfgkpstz])(?=\1))+")
+_INLINE_INITIAL_ROMAJI_RE = re.compile(
+    r"^(?P<romaji>[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+(?:\s+[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+){0,5})"
+    r"\s+(?P<rest>(?:means?|is|are|marks?|shows?|adds?|indicates?|expresses?|comes?\s+from|translates?\s+to|refers?\s+to|equals?)\b.*|=\s*.+)$",
+    re.IGNORECASE,
+)
+_INLINE_INTRODUCED_ROMAJI_RE = re.compile(
+    r"(?P<prefix>\b(?:(?:the|a)\s+)?(?P<kind>word|verb|phrase|suffix|prefix|particle|grammar|expression|form|term|"
+    r"auxiliary(?:\s+verb)?|adjective|noun|adverb|ending|stem)|"
+    r"\b(?:te-form|ta-form|past\s+tense|present\s+tense|dictionary\s+form|plain\s+form|polite\s+form|casual\s+form|negative\s+form|root|stem)\s+of|"
+    r"\bcomes?\s+from(?:\s+the\s+verb)?|\bderived\s+from|\bshort\s+for|"
+    r"\b(?:requests?|words?|particles?|expressions?|phrases?)\s+like)\s+"
+    r"(?P<romaji>[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+(?:\s+[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’\-]+){0,3})",
+    re.IGNORECASE,
+)
+_REFUSAL_PREFIX_RE = re.compile(
+    r"^(?:I\s+(?:can't|cannot)\s+(?:read\s+audio|read\s+it\s+aloud|read\s+aloud|speak)(?:\s+directly)?(?:\s+here)?|"
+    r"(?:please\s+)?use\s+the\s+(?:player's\s+)?read[- ]aloud\s+(?:button|feature)|"
+    r"(?:please\s+)?select\s+the\s+text\s+in\s+the\s+player\s+to\s+hear\s+it)"
+    r"(?:\s*,?\s*but\s+)?",
+    re.IGNORECASE,
+)
+_ROMAJI_WORD_RE = re.compile(r"(?:(?:sh|ch|ts|[kgnhbpmr]y|[bdfghjkmnprstwz])?[aiueo]|n'(?=[aiueoy])|n(?![aiueoy])|m(?=[bp])|([kpst])(?=\1))+")
 _ROMAJI_CUE_RE = re.compile(r"(?:sh|ch|ts|[kgnhbpmr]y)[aiueo]|(?:ou|uu|ii|ee|aa|kk|ss|tt|pp)")
-_ENGLISH_READING_NOTE_WORDS = frozenset({
-    "a", "an", "and", "are", "be", "do", "for", "he", "i", "in", "is", "it", "me",
-    "no", "of", "one", "or", "she", "so", "the", "to", "us", "was", "we", "you",
+_JAPANESE_PARTICLE_ROMAJI = frozenset({"wa", "ga", "wo", "o", "ni", "de", "yo", "ne", "ka", "mo", "no", "to", "e", "he"})
+_ENGLISH_WORDS_IN_ROMAJI_SPACE = frozenset({
+    "a", "abide", "abode", "abuse", "again", "age", "ago", "amide", "amuse", "an", "and",
+    "anime", "anode", "anyone", "ape", "are", "area", "aroma", "aside", "assume", "ate",
+    "auto", "babe", "bake", "ban", "banana", "bare", "base", "be", "bee", "before", "behave",
+    "beside", "beta", "bin", "bite", "bitten", "bone", "button", "chime", "chosen", "damage",
+    "dare", "data", "date", "daze", "debate", "define", "den", "denote", "depose", "derive",
+    "desire", "devote", "die", "dime", "dine", "diode", "divide", "do", "dome", "donate",
+    "done", "dosage", "dose", "doze", "due", "emoji", "entire", "era", "erode", "evade",
+    "eve", "even", "everyone", "fade", "fake", "fan", "fare", "fate", "fee", "figure", "fin",
+    "fine", "finite", "fire", "foe", "for", "fume", "fun", "furigana", "fuse", "future",
+    "game", "garage", "gate", "gave", "gaze", "gene", "go", "gone", "guide", "gun", "happen",
+    "hare", "hate", "have", "haze", "he", "hen", "here", "hero", "hi", "hidden", "hide",
+    "hiragana", "hire", "hoe", "home", "hope", "hose", "hue", "huge", "human", "humane", "i",
+    "idea", "image", "in", "inn", "insane", "inside", "into", "invade", "invite", "ion",
+    "ire", "is", "it", "joke", "kana", "kanji", "karaoke", "katakana", "kin", "kite",
+    "kitten", "made", "make", "mama", "man", "manage", "manga", "mare", "mate", "mature",
+    "maze", "me", "mean", "mega", "men", "menu", "meta", "mime", "mine", "mini", "minute",
+    "mirage", "misuse", "mitten", "mode", "more", "move", "movie", "mute", "name", "native",
+    "nature", "negative", "nine", "no", "node", "none", "nose", "note", "noun", "ode", "of",
+    "on", "one", "onto", "ooze", "open", "opera", "oppose", "or", "ore", "owe", "page", "pan",
+    "papa", "parade", "pea", "pen", "pie", "pin", "poke", "pose", "positive", "potato", "pun",
+    "pure", "rage", "rain", "ramen", "ran", "rare", "rate", "raze", "reason", "refuse",
+    "regime", "remote", "rename", "reside", "resume", "retire", "revive", "ride", "robe",
+    "romaji", "rome", "rope", "rose", "rotate", "rotten", "rude", "run", "rye", "sage",
+    "sake", "same", "savage", "save", "sea", "season", "see", "senate", "sensei", "severe",
+    "she", "side", "sin", "site", "size", "so", "soda", "sofa", "some", "someone", "son",
+    "soon", "sudden", "sue", "sun", "sure", "sushi", "take", "tan", "tea", "ten", "the",
+    "tide", "tie", "time", "tin", "tirade", "tire", "to", "toe", "tomato", "tome", "ton",
+    "tone", "too", "tuba", "tube", "tuna", "tune", "unite", "us", "usage", "use", "van",
+    "via", "vie", "vote", "wade", "wage", "wake", "wan", "ware", "was", "wave", "we", "wee",
+    "were", "wide", "win", "wine", "wire", "woe", "woke", "woman", "women", "won", "woo",
+    "wooden", "you", "zen", "zero", "zone", "zoo",
 })
+_MACRON_EXPANSIONS = str.maketrans({
+    "ā": "aa", "ī": "ii", "ū": "uu", "ē": "ee", "ō": "ou",
+    "â": "aa", "î": "ii", "û": "uu", "ê": "ee", "ô": "ou",
+})
+_ROMAJI_TO_HIRAGANA: dict[str, str] = {
+    "kya": "きゃ", "kyu": "きゅ", "kyo": "きょ",
+    "sha": "しゃ", "shu": "しゅ", "sho": "しょ", "sya": "しゃ", "syu": "しゅ", "syo": "しょ",
+    "cha": "ちゃ", "chu": "ちゅ", "cho": "ちょ", "tya": "ちゃ", "tyu": "ちゅ", "tyo": "ちょ", "cya": "ちゃ", "cyu": "ちゅ", "cyo": "ちょ",
+    "nya": "にゃ", "nyu": "にゅ", "nyo": "にょ",
+    "hya": "ひゃ", "hyu": "ひゅ", "hyo": "ひょ",
+    "mya": "みゃ", "myu": "みゅ", "myo": "みょ",
+    "rya": "りゃ", "ryu": "りゅ", "ryo": "りょ",
+    "gya": "ぎゃ", "gyu": "ぎゅ", "gyo": "ぎょ",
+    "ja": "じゃ", "ju": "じゅ", "jo": "じょ", "jya": "じゃ", "jyu": "じゅ", "jyo": "じょ", "zya": "じゃ", "zyu": "じゅ", "zyo": "じょ",
+    "bya": "びゃ", "byu": "びゅ", "byo": "びょ",
+    "pya": "ぴゃ", "pyu": "ぴゅ", "pyo": "ぴょ",
+    "shi": "し", "chi": "ち", "tsu": "つ", "dzu": "づ",
+    "ka": "か", "ki": "き", "ku": "く", "ke": "け", "ko": "こ",
+    "sa": "さ", "si": "し", "su": "す", "se": "せ", "so": "そ",
+    "ta": "た", "ti": "ち", "tu": "つ", "te": "て", "to": "と",
+    "na": "な", "ni": "に", "nu": "ぬ", "ne": "ね", "no": "の",
+    "ha": "は", "hi": "ひ", "fu": "ふ", "hu": "ふ", "he": "へ", "ho": "ほ",
+    "ma": "ま", "mi": "み", "mu": "む", "me": "め", "mo": "も",
+    "ya": "や", "yu": "ゆ", "yo": "よ",
+    "ra": "ら", "ri": "り", "ru": "る", "re": "れ", "ro": "ろ",
+    "wa": "わ", "wo": "を",
+    "ga": "が", "gi": "ぎ", "gu": "ぐ", "ge": "げ", "go": "ご",
+    "za": "ざ", "ji": "じ", "zi": "じ", "zu": "ず", "ze": "ぜ", "zo": "ぞ",
+    "da": "だ", "di": "ぢ", "du": "づ", "de": "で", "do": "ど",
+    "ba": "ば", "bi": "び", "bu": "ぶ", "be": "べ", "bo": "ぼ",
+    "pa": "ぱ", "pi": "ぴ", "pu": "ぷ", "pe": "ぺ", "po": "ぽ",
+    "a": "あ", "i": "い", "u": "う", "e": "え", "o": "お",
+}
 
 
 def clean_for_speech(text: str) -> str:
@@ -234,59 +334,311 @@ def clean_for_speech(text: str) -> str:
 
 def normalize_romaji_reading(text: str) -> str:
     unaccented = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
-    return " ".join(unaccented.lower().strip(" \"'“”‘’.,;:!?。、？！").replace("’", "'").replace("-", " ").split())
+    collapsed = re.sub(r"([bcdfghjklmnpqrstvwxyz])\1{2,}", r"\1\1", unaccented.lower())
+    return " ".join(collapsed.strip(" \"'“”‘’.,;:!?。、？！").replace("’", "'").replace("-", " ").split())
+
+
+def romaji_to_hiragana(text: str) -> str:
+    expanded = text.lower().translate(_MACRON_EXPANSIONS).replace("’", "'")
+    s = re.sub(r"([bcdfghjklmnpqrstvwxyz])\1{2,}", r"\1\1", expanded)
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace() or ch == "-":
+            if out and out[-1] != " ":
+                out.append(" ")
+            i += 1
+            continue
+        if ch == "'":
+            i += 1
+            continue
+        if s[i:i + 3] == "tch":
+            out.append("っ")
+            i += 1
+            continue
+        if i + 1 < n and ch == s[i + 1] and ch in "kstpc":
+            out.append("っ")
+            i += 1
+            continue
+        if ch == "n":
+            if i + 1 == n:
+                out.append("ん")
+                i += 1
+                continue
+            nxt = s[i + 1]
+            if nxt == "'":
+                out.append("ん")
+                i += 2
+                continue
+            if nxt == "n" or nxt not in "aiueoy":
+                out.append("ん")
+                i += 1
+                continue
+        if ch == "m" and i + 1 < n and s[i + 1] in "bp":
+            out.append("ん")
+            i += 1
+            continue
+        matched = False
+        for length in (3, 2, 1):
+            chunk = s[i:i + length]
+            kana = _ROMAJI_TO_HIRAGANA.get(chunk)
+            if kana is not None:
+                out.append(kana)
+                i += length
+                matched = True
+                break
+        if not matched:
+            return ""
+    return "".join(out).strip()
+
+
+def _normalize_kana_for_match(text: str) -> str:
+    chars: list[str] = []
+    vowel_map = {
+        "あ": "あ", "か": "あ", "さ": "あ", "た": "あ", "な": "あ", "は": "あ", "ま": "あ", "や": "あ", "ら": "あ", "わ": "あ",
+        "が": "あ", "ざ": "あ", "だ": "あ", "ば": "あ", "ぱ": "あ", "ゃ": "あ",
+        "い": "い", "き": "い", "し": "い", "ち": "い", "に": "い", "ひ": "い", "み": "い", "り": "い", "ぎ": "い", "じ": "い", "ぢ": "い", "び": "い", "ぴ": "い",
+        "う": "う", "く": "う", "す": "う", "つ": "う", "ぬ": "う", "ふ": "う", "む": "う", "ゆ": "う", "る": "う", "ぐ": "う", "ず": "う", "づ": "う", "ぶ": "う", "ぷ": "う", "ゅ": "う",
+        "え": "え", "け": "え", "せ": "え", "て": "え", "ね": "え", "へ": "え", "め": "え", "れ": "え", "げ": "え", "ぜ": "え", "で": "え", "べ": "え", "ぺ": "え",
+        "お": "お", "こ": "お", "そ": "お", "と": "お", "の": "お", "ほ": "お", "も": "お", "よ": "お", "ろ": "お", "を": "お", "ご": "お", "ぞ": "お", "ど": "お", "ぼ": "お", "ぽ": "お", "ょ": "お",
+    }
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            ch = chr(code - 0x60)
+        if ch == "ー" and chars:
+            chars.append(vowel_map.get(chars[-1], ""))
+        elif 0x3041 <= ord(ch) <= 0x3096:
+            chars.append(ch)
+    norm = "".join(chars).replace("を", "お").replace("おう", "おお")
+    return norm
+
+
+def _romaji_matches_kana(note: str, jp_text: str) -> bool:
+    if not jp_text or any(not (0x3040 <= ord(c) <= 0x30FF or c in "ー、。！？…「」『』 ") for c in jp_text):
+        return False
+    jp_norm = _normalize_kana_for_match(jp_text)
+    if not jp_norm:
+        return False
+    romaji_kana = romaji_to_hiragana(note)
+    if not romaji_kana:
+        return False
+    note_norm = _normalize_kana_for_match(romaji_kana)
+    if note_norm == jp_norm:
+        return True
+    # Particle reading equivalences: は↔わ, へ↔え
+    return jp_norm.replace("は", "わ").replace("へ", "え") == note_norm.replace("は", "わ").replace("へ", "え")
 
 
 def spoken_tutor_clause(
-    clause: str, romaji_hints: tuple[str, ...], reading_target: str, spoken_japanese: set[str],
+    clause: str,
+    romaji_hints: tuple[str, ...],
+    reading_target: str,
+    spoken_japanese: set[str],
+    *,
+    has_spoken: bool = False,
 ) -> str:
-    def is_reading(note: str, *, labeled: bool = False, bare: bool = False) -> bool:
+    hint_tokens = frozenset(
+        tok for hint in romaji_hints for tok in hint.split()
+        if len(tok) >= 3 and tok not in _ENGLISH_WORDS_IN_ROMAJI_SPACE
+    )
+
+    def is_romaji_token(word: str, *, allow_particle: bool = False) -> bool:
+        if not word:
+            return False
+        if allow_particle and word in _JAPANESE_PARTICLE_ROMAJI:
+            return True
+        if word in _ENGLISH_WORDS_IN_ROMAJI_SPACE:
+            return False
+        return bool(_ROMAJI_WORD_RE.fullmatch(word))
+
+    def is_reading(note: str, *, labeled: bool = False, bare: bool = False, allow_single: bool = False, allow_particles: bool = False) -> bool:
         reading = normalize_romaji_reading(note)
         if not reading:
             return False
-        if (labeled or len(reading) >= 4) and any(f" {reading} " in f" {hint} " for hint in romaji_hints):
-            return True
         words = reading.split()
+        if (labeled or len(reading) >= 4) and any(f" {reading} " in f" {hint} " for hint in romaji_hints):
+            if labeled or not all(w in _ENGLISH_WORDS_IN_ROMAJI_SPACE for w in words):
+                return True
         has_romaji_cue = _ROMAJI_CUE_RE.search(reading)
-        if not labeled and (_ENGLISH_READING_NOTE_WORDS.intersection(words) or (len(words) < 2 and not has_romaji_cue)):
+        if bare:
+            if len(words) < 2 or (len(words) < 4 and not has_romaji_cue):
+                return False
+            if all(w in _ENGLISH_WORDS_IN_ROMAJI_SPACE for w in words):
+                return False
+            return all(is_romaji_token(w, allow_particle=True) for w in words)
+        if labeled:
+            return all(_ROMAJI_WORD_RE.fullmatch(w) for w in words)
+        if allow_single:
+            if len(words) == 1:
+                return is_romaji_token(words[0], allow_particle=allow_particles)
+            if any(w not in _ENGLISH_WORDS_IN_ROMAJI_SPACE and _ROMAJI_WORD_RE.fullmatch(w) for w in words):
+                return all(is_romaji_token(w, allow_particle=True) for w in words)
             return False
-        if bare and (len(words) < 2 or (len(words) < 4 and not has_romaji_cue)):
+        if any(w in _ENGLISH_WORDS_IN_ROMAJI_SPACE for w in words) or (len(words) < 2 and not has_romaji_cue):
             return False
         return all(_ROMAJI_WORD_RE.fullmatch(word) for word in words)
 
-    labeled_reading = _READING_LINE_RE.fullmatch(clause)
-    if (labeled_reading and is_reading(labeled_reading[1], labeled=True)) or is_reading(clause, bare=True):
-        if spoken_japanese or not reading_target:
-            return ""
-        clause = reading_target
     if spoken_japanese:
         if re.fullmatch(
-            r"(?:I (?:can't|cannot) (?:read audio|read it aloud|speak)(?: directly)?(?: here)?|"
+            r"(?:I (?:can't|cannot) (?:read audio|read it aloud|read aloud|speak)(?: directly)?(?: here)?|"
             r"(?:please )?use the (?:player's )?read[- ]aloud (?:button|feature)|"
             r"(?:(?:let us|let's|I will|please) )?read (?:this|the) (?:phrase|sentence|line|part)(?: now)?|"
             r"(?:please )?select the text in the player to hear it)[.!]?", clause, re.IGNORECASE,
         ):
             return ""
+        stripped_refusal = _REFUSAL_PREFIX_RE.sub("", clause).strip()
+        if stripped_refusal != clause:
+            if not stripped_refusal:
+                return ""
+            clause = stripped_refusal[0].upper() + stripped_refusal[1:]
+
+    labeled_reading = _READING_LINE_RE.fullmatch(clause)
+    if labeled_reading:
+        payload = labeled_reading[1].strip()
+        if _JAPANESE_SPEECH_RE.search(payload):
+            clause = payload
+        else:
+            if spoken_japanese or has_spoken or not reading_target:
+                return ""
+            clause = reading_target
+    elif is_reading(clause, bare=True):
+        if spoken_japanese or has_spoken or not reading_target:
+            return ""
+        clause = reading_target
+
+    if spoken_japanese:
         gloss = _READING_GLOSS_RE.fullmatch(clause)
         if gloss and len(gloss[1].split()) >= 3 and is_reading(gloss[1], labeled=True):
             clause = f"That phrase {gloss[2]}"
 
     def omit_reading_note(match: re.Match[str]) -> str:
-        labeled = _READING_LINE_RE.fullmatch(match[2])
-        note = labeled[1] if labeled else match[2]
-        return match[1] if is_reading(note, labeled=labeled is not None) else match[0]
+        note = match["note"].strip()
+        jp = match["jp"]
+        if _JAPANESE_SPEECH_RE.search(note) and not re.search(r"[A-Za-z]", note):
+            return f"{jp}{match['sep']}"
+        labeled = _READING_LINE_RE.fullmatch(note)
+        inner = labeled[1] if labeled else note
+        if (
+            labeled is not None
+            or _romaji_matches_kana(inner, jp)
+            or is_reading(inner, allow_single=True, allow_particles=False)
+        ):
+            return f"{jp}{match['sep']}"
+        return match[0]
 
     clause = _READING_AFTER_JAPANESE_RE.sub(omit_reading_note, clause)
 
+    def omit_echo_after_japanese(match: re.Match[str]) -> str:
+        jp = match["jp"]
+        romaji = match["romaji"]
+        link = (match["link"] or "").lower()
+        if _romaji_matches_kana(romaji, jp) or is_reading(romaji, allow_single=True, allow_particles=False):
+            return f"{jp}," if link == "is" else jp
+        return match[0]
+
+    clause = _ECHO_AFTER_JAPANESE_RE.sub(omit_echo_after_japanese, clause)
+
+    def omit_romaji_before_japanese(match: re.Match[str]) -> str:
+        romaji = match["romaji"]
+        jp = match["jp"]
+        if _romaji_matches_kana(romaji, jp) or is_reading(romaji, allow_single=True, allow_particles=False):
+            return jp
+        return match[0]
+
+    clause = _ROMAJI_BEFORE_JAPANESE_RE.sub(omit_romaji_before_japanese, clause)
+
     def omit_quoted_reading(match: re.Match[str]) -> str:
         note = match[3] or match[4]
-        if not is_reading(note, labeled=bool(match["read"])):
+        if not is_reading(note, labeled=bool(match["read"]), allow_single=bool(match["subject"])):
             return match[0]
         if match["read"]:
             return "" if spoken_japanese else reading_target
         return match["subject"] or "that phrase"
 
     clause = _QUOTED_READING_RE.sub(omit_quoted_reading, clause)
+
+    # Convert remaining inline romaji inside English prose to hiragana so the Japanese voice reads it natively.
+    def romaji_span_to_kana(span: str, *, allow_particles: bool = False) -> str | None:
+        norm = normalize_romaji_reading(span)
+        words = norm.split()
+        if not words:
+            return None
+        if len(words) == 1:
+            if not is_romaji_token(words[0], allow_particle=allow_particles):
+                return None
+        else:
+            if not any(w not in _ENGLISH_WORDS_IN_ROMAJI_SPACE and _ROMAJI_WORD_RE.fullmatch(w) for w in words):
+                return None
+            if not all(is_romaji_token(w, allow_particle=True) for w in words):
+                return None
+        kana = romaji_to_hiragana(span)
+        return kana or None
+
+    initial_match = _INLINE_INITIAL_ROMAJI_RE.fullmatch(clause)
+    if initial_match:
+        rest = initial_match["rest"]
+        allow_p = bool(re.match(r"^(?:marks?|means?|is\b|=)", rest, re.IGNORECASE))
+        kana = romaji_span_to_kana(initial_match["romaji"], allow_particles=allow_p)
+        if kana:
+            if rest.startswith("="):
+                rest = f"means {rest[1:].lstrip()}"
+            clause = f"{kana} {rest}"
+
+    pos = 0
+    while True:
+        match = _INLINE_INTRODUCED_ROMAJI_RE.search(clause, pos)
+        if match is None:
+            break
+        prefix = match["prefix"]
+        kind = (match["kind"] or "").lower()
+        words = match["romaji"].split()
+        consumed: list[str] = []
+        allow_p = kind == "particle"
+        for idx, raw_w in enumerate(words):
+            w = normalize_romaji_reading(raw_w)
+            if not w:
+                break
+            if idx == 0:
+                if not is_romaji_token(w, allow_particle=allow_p):
+                    break
+                consumed.append(raw_w)
+            else:
+                if is_romaji_token(w, allow_particle=True) and (w not in _ENGLISH_WORDS_IN_ROMAJI_SPACE or w in _JAPANESE_PARTICLE_ROMAJI):
+                    consumed.append(raw_w)
+                else:
+                    break
+        while len(consumed) > 1 and normalize_romaji_reading(consumed[-1]) in _ENGLISH_WORDS_IN_ROMAJI_SPACE:
+            consumed.pop()
+        kana = romaji_span_to_kana(" ".join(consumed), allow_particles=allow_p) if consumed else None
+        if not kana:
+            pos = match.start("romaji")
+            continue
+        # Replace only the consumed words so later patterns (e.g. "te-form of matu") remain visible.
+        consumed_re = r"\s+".join(re.escape(w) for w in consumed)
+        span_match = re.match(consumed_re, clause[match.start("romaji"):])
+        if not span_match:
+            pos = match.end("prefix")
+            continue
+        rep_start = match.start("romaji")
+        rep_end = rep_start + span_match.end()
+        clause = clause[:rep_start] + kana + clause[rep_end:]
+        pos = rep_start + len(kana)
+
+    if hint_tokens:
+        def convert_hint_token(match: re.Match[str]) -> str:
+            raw = match[0]
+            norm = normalize_romaji_reading(raw)
+            if norm in hint_tokens:
+                kana = romaji_to_hiragana(raw)
+                if kana:
+                    return kana
+            return raw
+
+        clause = re.sub(r"\b[A-Za-zāīūēōâîûêôĀĪŪĒŌ'’]{3,}\b", convert_hint_token, clause)
+
     english_prose = any(char.isalnum() for char in _JAPANESE_SPEECH_RE.sub("", clause))
 
     def japanese_key(text: str) -> str:
@@ -296,11 +648,13 @@ def spoken_tutor_clause(
 
     def quote_japanese_once(match: re.Match[str]) -> str:
         key = japanese_key(match[0])
-        repeats_target = len(target_key) > 1 and target_key in spoken_japanese and target_key in key
+        repeats_target = not english_prose and len(target_key) > 1 and target_key in spoken_japanese and target_key in key
         if key in spoken_japanese or repeats_target:
             preceding = clause[:match.start()].rstrip(" \"'“‘「『")
             if not english_prose or _JAPANESE_REFERENCE_RE.search(preceding):
                 return ""
+            if len(spoken_japanese) > 1:
+                return match[0]
             return "that phrase"
         spoken_japanese.add(key)
         return match[0]
@@ -401,11 +755,11 @@ def normalize_context(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def build_grounded_context(ctx: dict[str, Any]) -> str:
+def build_grounded_context(ctx: dict[str, Any], *, include_romaji: bool = False) -> str:
     parts: list[str] = []
     if ctx.get("sentence"):
         line = f'Line: "{ctx["sentence"]}"'
-        if ctx.get("sentenceRomaji"):
+        if include_romaji and ctx.get("sentenceRomaji"):
             line += f' ({ctx["sentenceRomaji"]})'
         parts.append(line)
     if ctx.get("sentenceEn"):
@@ -418,7 +772,7 @@ def build_grounded_context(ctx: dict[str, Any]) -> str:
         parts.append(f'Next: "{ctx["nextLine"]}"')
     if ctx.get("activeWord"):
         w = ctx["activeWord"]
-        readings = [x for x in (ctx.get("furigana"), ctx.get("romaji")) if x]
+        readings = [x for x in (ctx.get("furigana"), ctx.get("romaji") if include_romaji else "") if x]
         if readings:
             w += f" [{' / '.join(readings)}]"
         if ctx.get("meaning"):
@@ -793,9 +1147,16 @@ class TutorSession:
 
         requested_tool = requested_vocabulary_tool(user_text)
         tools = [tool for tool in LINGUAPLAY_TOOLS if tool["function"]["name"] == requested_tool]
-        grounded = build_grounded_context(ctx)
+        wants_romaji = bool(re.search(r"\b(?:romaji|rōmaji|romaniz\w*)\b", user_text, re.IGNORECASE))
+        grounded = build_grounded_context(ctx, include_romaji=wants_romaji)
         user_content = f"[{grounded}]\n{user_text}" if grounded else user_text
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        system_prompt = SYSTEM_PROMPT
+        if wants_romaji:
+            system_prompt += (
+                " The user asked for romanization: explain using Japanese script first, "
+                "then put the romanization only in a final separate sentence starting with 'Romaji:'."
+            )
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         messages.extend(history)
         messages.append({"role": "user", "content": user_content})
 
@@ -810,7 +1171,13 @@ class TutorSession:
 
         def speak_model_clause(clause: str) -> None:
             nonlocal first_clause_ts
-            spoken = spoken_tutor_clause(clause, romaji_hints, reading_target, spoken_japanese)
+            spoken = spoken_tutor_clause(
+                clause,
+                romaji_hints,
+                reading_target,
+                spoken_japanese,
+                has_spoken=first_clause_ts is not None,
+            )
             if spoken:
                 if first_clause_ts is None:
                     first_clause_ts = time.perf_counter()
