@@ -125,6 +125,53 @@ class _MockLLMServer:
 
 
 class VoiceAgentUnitTests(unittest.TestCase):
+    def test_japanese_explanation_scope_preserves_definitions_and_player_help(self):
+        for question in (
+            'Can you explain the Japanese in this line?',
+            'Can you explain this sentence?',
+            'Explain why this grammar is used here.',
+            'Can you explain it?',
+            'Please break it down word by word.',
+            'Walk me through this phrase.',
+            'I know the English. Teach me how the Japanese works.',
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(svc.asks_for_japanese_breakdown(question))
+        for question in (
+            'Translate the whole sentence into English.',
+            'What does the selected word mean?',
+            'Explain the word 卵.',
+            'Explain the Japanese word 卵.',
+            'Explain how to save this word to Anki.',
+            'Explain what back five seconds does.',
+            'Save 卵 to Anki.',
+            'How do you read 卵?',
+        ):
+            with self.subTest(question=question):
+                self.assertFalse(svc.asks_for_japanese_breakdown(question))
+
+    def test_explanations_use_repeatable_generation_and_keep_the_original_question(self):
+        llm = Mock()
+        llm.stream_chat.side_effect = lambda *args, **kwargs: iter(())
+        session = svc.TutorSession(llm)
+        session.update_context({'sentence': '卵が二つしか残っていない。', 'activeWord': '卵'})
+        explanation = 'Can you explain this sentence?'
+        session.run_turn(explanation)
+        self.assertEqual(llm.stream_chat.call_args.kwargs['temperature'], 0.0)
+        messages = llm.stream_chat.call_args.args[0]
+        self.assertIn(explanation, messages[-1]['content'])
+        self.assertEqual(session.history[0]['content'], explanation)
+
+        for question in (
+            'Explain the word 卵.',
+            'Explain how to save this word to Anki.',
+            'Explain what back five seconds does.',
+        ):
+            with self.subTest(question=question):
+                session.run_turn(question)
+                self.assertEqual(llm.stream_chat.call_args.kwargs['temperature'], 0.3)
+                self.assertTrue(llm.stream_chat.call_args.args[0][-1]['content'].endswith(question))
+
     def test_speech_routes_japanese_to_its_voice(self):
         audio = svc.LeanAudioEngine(
             models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=1,
