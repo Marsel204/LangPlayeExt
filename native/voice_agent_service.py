@@ -1063,6 +1063,57 @@ class OpenAICompatClient:
             except Exception:
                 pass
 
+    def complete_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, bytes]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+        }
+        if isinstance(response_format, dict):
+            payload["response_format"] = response_format
+        if isinstance(temperature, (int, float)) and 0.0 <= float(temperature) <= 2.0:
+            payload["temperature"] = float(temperature)
+        if isinstance(max_tokens, int) and 1 <= max_tokens <= 4096:
+            payload["max_tokens"] = max_tokens
+        if self.is_loopback:
+            payload["cache_prompt"] = True
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "close",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        req_timeout = max(self.timeout, float(timeout)) if timeout else max(self.timeout, 120.0)
+        if self.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=req_timeout, context=ssl.create_default_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=req_timeout)
+
+        try:
+            conn.request("POST", self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(2 * 1024 * 1024)
+            return resp.status, raw
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 
 @dataclass
 class TurnOutcome:
@@ -2234,6 +2285,19 @@ class VoiceAgentServer:
 
         cors = f"Access-Control-Allow-Origin: {origin}\r\n" if origin else ""
 
+        if method == "OPTIONS" and path in {"/health", "/v1/models", "/v1/chat/completions"}:
+            resp = (
+                f"HTTP/1.1 204 No Content\r\n"
+                f"{cors}"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ).encode("latin1")
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
         if method == "GET" and path == "/health":
             payload = json.dumps({
                 "ok": True,
@@ -2243,6 +2307,7 @@ class VoiceAgentServer:
                 "audio": bool(self._audio and self._audio.is_audio_available),
                 "llmUrl": self.llm.base_url,
                 "llmModel": self.llm.model,
+                "localChat": True,
             }).encode("utf-8")
             resp = (
                 f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -2251,6 +2316,24 @@ class VoiceAgentServer:
             writer.write(resp)
             await writer.drain()
             writer.close()
+            return
+
+        if method == "GET" and path == "/v1/models":
+            payload = json.dumps({
+                "object": "list",
+                "data": [{"id": self.llm.model, "object": "model"}],
+            }).encode("utf-8")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                f"{cors}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+            ).encode("latin1") + payload
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
+
+        if method == "POST" and path == "/v1/chat/completions":
+            await self._handle_chat_completions(reader, writer, headers, cors)
             return
 
         if method == "GET" and path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
@@ -2275,6 +2358,80 @@ class VoiceAgentServer:
         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await writer.drain()
         writer.close()
+
+    async def _send_json_response(
+        self, writer: asyncio.StreamWriter, status: int, reason: str, payload: bytes, cors: str
+    ) -> None:
+        resp = (
+            f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+            f"{cors}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+        ).encode("latin1") + payload
+        writer.write(resp)
+        await writer.drain()
+        writer.close()
+
+    async def _handle_chat_completions(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+        cors: str,
+    ) -> None:
+        try:
+            content_length = int(headers.get("content-length", ""))
+        except ValueError:
+            err = json.dumps({"error": {"message": "Missing or invalid Content-Length"}}).encode("utf-8")
+            await self._send_json_response(writer, 400, "Bad Request", err, cors)
+            return
+        if content_length <= 0 or content_length > 262144:
+            status, reason = (413, "Payload Too Large") if content_length > 262144 else (400, "Bad Request")
+            err = json.dumps({"error": {"message": "Invalid chat completions payload size"}}).encode("utf-8")
+            await self._send_json_response(writer, status, reason, err, cors)
+            return
+        try:
+            raw_body = await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0)
+            req_json = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            err = json.dumps({"error": {"message": "Invalid JSON body"}}).encode("utf-8")
+            await self._send_json_response(writer, 400, "Bad Request", err, cors)
+            return
+
+        messages = req_json.get("messages") if isinstance(req_json, dict) else None
+        if (
+            not isinstance(messages, list)
+            or not messages
+            or not all(
+                isinstance(m, dict)
+                and m.get("role") in {"system", "user", "assistant"}
+                and isinstance(m.get("content"), str)
+                for m in messages
+            )
+        ):
+            err = json.dumps({"error": {"message": "Invalid chat messages"}}).encode("utf-8")
+            await self._send_json_response(writer, 400, "Bad Request", err, cors)
+            return
+
+        response_format = req_json.get("response_format") if isinstance(req_json.get("response_format"), dict) else None
+        temperature = req_json.get("temperature")
+        max_tokens = req_json.get("max_completion_tokens") or req_json.get("max_tokens")
+        if not isinstance(max_tokens, int):
+            max_tokens = None
+
+        try:
+            status, upstream_body = await asyncio.to_thread(
+                self.llm.complete_chat,
+                messages,
+                response_format=response_format,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            err = json.dumps({"error": {"message": f"Local model request failed: {exc}"}}).encode("utf-8")
+            await self._send_json_response(writer, 502, "Bad Gateway", err, cors)
+            return
+
+        reason = "OK" if status == 200 else "Error"
+        await self._send_json_response(writer, status, reason, upstream_body, cors)
 
     async def _claim_owner(self, writer: asyncio.StreamWriter) -> None:
         with self._epoch_lock:
@@ -2490,7 +2647,7 @@ async def managed_llm(args: argparse.Namespace, stop: asyncio.Event):
     process = await asyncio.create_subprocess_exec(
         str(args.llama_server), "--model", str(args.local_model),
         "--host", "127.0.0.1", "--port", str(args.llama_port), "--alias", LOCAL_MODEL_ALIAS,
-        "--ctx-size", "2048", "--parallel", "1", "--jinja", "--no-webui", "--no-warmup",
+        "--ctx-size", "4096", "--parallel", "1", "--jinja", "--no-webui", "--no-warmup",
         env=env, stdin=subprocess.DEVNULL,
     )
     try:

@@ -257,3 +257,120 @@ test('background worker enforces sender/permissions on TEST_VOICE_AGENT and rela
   assert.ok(createdSockets[0].sent.includes(JSON.stringify({ type: 'cmd', cmd: 'pause' })));
   assert.equal(createdSockets[0].readyState, FakeWebSocket.CLOSED);
 });
+
+test('local AI mode routes hybrid and all-local tasks through the local voice agent /v1 relay', async () => {
+  let onMessageCb = null;
+  const calls = [];
+  const storageState = {
+    linguaplay_9router_url: 'http://127.0.0.1:20128/v1',
+    linguaplay_9router_model: 'ds/deepseek-chat',
+    linguaplay_voice_agent_url: 'http://127.0.0.1:8787',
+    linguaplay_voice_agent_autostart: false,
+    linguaplay_local_ai_mode: 'hybrid'
+  };
+
+  const sandbox = {
+    URL,
+    AbortSignal,
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: async (url, opts) => {
+      calls.push({ url: String(url), method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+      if (String(url).endsWith('/health')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, service: 'linguaplay-voice-agent', state: 'idle', audio: false, llmModel: 'linguaplay-voice-q4-k-m', localChat: true })
+        };
+      }
+      if (String(url).startsWith('http://127.0.0.1:8787/v1/chat/completions')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: '{"ok":true,"from":"local"}' } }] })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '{"ok":true,"from":"9router"}' } }] })
+      };
+    },
+    chrome: {
+      action: { onClicked: { addListener() {} } },
+      permissions: { contains: async () => true },
+      storage: {
+        local: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of Array.isArray(keys) ? keys : Object.keys(storageState)) {
+              if (k in storageState) out[k] = storageState[k];
+            }
+            if (cb) cb(out);
+            return Promise.resolve(out);
+          },
+          set(obj, cb) { Object.assign(storageState, obj); if (cb) cb(); return Promise.resolve(); }
+        }
+      },
+      runtime: {
+        id: 'abcdefghijklmnopabcdefghijklmnop',
+        getURL: p => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${p}`,
+        getPlatformInfo() {},
+        onInstalled: { addListener() {} },
+        onMessage: { addListener(cb) { onMessageCb = cb; } },
+        onConnect: { addListener() {} }
+      }
+    }
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), sandbox);
+  const sender = { id: sandbox.chrome.runtime.id, url: 'https://www.youtube.com/watch?v=abc' };
+  const callAi = (req) => new Promise(resolve => onMessageCb({ action: 'CALL_9ROUTER_AI', ...req }, sender, resolve));
+
+  // Hybrid: music goes local
+  const musicRes = await callAi({ messages: [{ role: 'user', content: 'song?' }], isJson: true, task: 'music' });
+  assert.equal(musicRes.success, true);
+  assert.equal(musicRes.backend, 'local');
+  assert.equal(musicRes.content, '{"ok":true,"from":"local"}');
+
+  // Hybrid: breakdown stays on 9Router when a model is configured
+  const breakdownCloud = await callAi({ messages: [{ role: 'user', content: 'explain' }], isJson: true, sentenceExplanation: true, task: 'breakdown' });
+  assert.equal(breakdownCloud.success, true);
+  assert.equal(breakdownCloud.backend, undefined);
+  assert.equal(breakdownCloud.content, '{"ok":true,"from":"9router"}');
+
+  // Hybrid: breakdown falls back to local when no 9Router model is configured
+  storageState.linguaplay_9router_model = '';
+  const breakdownFallback = await callAi({ messages: [{ role: 'user', content: 'explain' }], isJson: true, sentenceExplanation: true, task: 'breakdown' });
+  assert.equal(breakdownFallback.success, true);
+  assert.equal(breakdownFallback.backend, 'local');
+
+  // All-local: study_chat goes local even when a 9Router model is set
+  storageState.linguaplay_9router_model = 'ds/deepseek-chat';
+  storageState.linguaplay_local_ai_mode = 'all';
+  const studyLocal = await callAi({ messages: [{ role: 'user', content: 'why?' }], isJson: false, task: 'study_chat' });
+  assert.equal(studyLocal.success, true);
+  assert.equal(studyLocal.backend, 'local');
+
+  // Local context budgeting: retains system + newest turns and drops oldest history + orphaned assistant reply
+  const longHistory = [
+    { role: 'system', content: 'You are Sensei. Context Sentence: "昨日ケーキを食べた。"' },
+  ];
+  for (let i = 1; i <= 16; i++) {
+    longHistory.push({ role: 'user', content: `Turn ${i} question: ${'日本語の文法について詳しく教えてください。'.repeat(12)}` });
+    longHistory.push({ role: 'assistant', content: `Turn ${i} answer: ${'This explains the particle nuance in detail. '.repeat(24)}` });
+  }
+  longHistory.push({ role: 'user', content: 'Latest follow-up question?' });
+  const budgetedRes = await callAi({ messages: longHistory, isJson: false, task: 'study_chat' });
+  assert.equal(budgetedRes.success, true);
+  const lastLocalReq = calls.filter(c => c.url.includes('/v1/chat/completions')).at(-1);
+  assert.equal(lastLocalReq.body.max_tokens, 768);
+  assert.equal(lastLocalReq.body.messages[0].role, 'system');
+  assert.equal(lastLocalReq.body.messages.at(-1).content, 'Latest follow-up question?');
+  assert.equal(lastLocalReq.body.messages[1].role, 'user');
+  assert.ok(lastLocalReq.body.messages.length < longHistory.length, 'Oldest history turns must be trimmed');
+  assert.ok(!lastLocalReq.body.messages.some(m => m.content.startsWith('Turn 1 ')), 'Oldest turn must be dropped');
+});

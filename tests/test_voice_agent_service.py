@@ -85,6 +85,16 @@ class _MockLLMServer:
                 body = json.loads(self.rfile.read(length).decode('utf-8'))
                 parent.received.append(body)
                 last_user = body['messages'][-1]['content']
+                if body.get('stream') is False:
+                    reply = json.dumps({
+                        'choices': [{'message': {'role': 'assistant', 'content': f'local:{last_user}'}, 'finish_reason': 'stop'}],
+                    }).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
@@ -825,6 +835,64 @@ http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_for
             self.assertEqual(cfg['agent_port'], 8899)
             self.assertEqual(cfg['agent_llm_url'], 'http://127.0.0.1:8080/v1')
             self.assertTrue(cfg['agent_no_audio'])
+
+    def test_local_chat_completions_relay_and_origin_guard(self):
+        async def scenario():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1', port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model=svc.LOCAL_MODEL_ALIAS,
+                enable_audio=False,
+            )
+            port = await server.start_async()
+            try:
+                def http_call(method, path, payload=None, origin=None):
+                    headers = {'Content-Type': 'application/json'} if payload is not None else {}
+                    if origin:
+                        headers['Origin'] = origin
+                    req = urllib.request.Request(
+                        f'http://127.0.0.1:{port}{path}',
+                        data=json.dumps(payload).encode('utf-8') if payload is not None else None,
+                        headers=headers,
+                        method=method,
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        return resp.status, json.loads(resp.read().decode('utf-8'))
+
+                status, health = await asyncio.to_thread(http_call, 'GET', '/health')
+                self.assertEqual(status, 200)
+                self.assertTrue(health.get('localChat'))
+
+                status, models = await asyncio.to_thread(http_call, 'GET', '/v1/models')
+                self.assertEqual(status, 200)
+                self.assertEqual(models['data'][0]['id'], svc.LOCAL_MODEL_ALIAS)
+
+                status, reply = await asyncio.to_thread(
+                    http_call,
+                    'POST',
+                    '/v1/chat/completions',
+                    {'messages': [{'role': 'user', 'content': 'ping'}], 'response_format': {'type': 'json_object'}},
+                    'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(reply['choices'][0]['message']['content'], 'local:ping')
+                self.assertEqual(self.mock_llm.received[-1]['model'], svc.LOCAL_MODEL_ALIAS)
+                self.assertEqual(self.mock_llm.received[-1]['response_format'], {'type': 'json_object'})
+
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    await asyncio.to_thread(
+                        http_call,
+                        'POST',
+                        '/v1/chat/completions',
+                        {'messages': [{'role': 'user', 'content': 'ping'}]},
+                        'https://evil.example',
+                    )
+                self.assertEqual(denied.exception.code, 403)
+                denied.exception.close()
+            finally:
+                await server.stop_async()
+
+        asyncio.run(scenario())
 
 
 if __name__ == '__main__':

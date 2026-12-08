@@ -66,6 +66,20 @@ def main():
     local_llm = existing.get('agent_local_llm')
     if args.agent_local_model:
         local_llm = {'model': str(args.agent_local_model), 'executable': str(args.agent_llama_server), 'port': llama_port}
+        try:
+            from download_voice_model import verify_existing
+            from voice_model_setup import default_model, file_stamp
+            if args.agent_local_model == default_model().resolve():
+                identity = verify_existing(args.agent_local_model)
+                if identity is not None:
+                    state_path = Path(previous.get('state_dir', str(args.state_dir.expanduser().resolve())))
+                    state_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    (state_path / 'voice-model-verified.txt').write_text(file_stamp(identity))
+                    local_llm['profile'] = 'tuned'
+                    existing_local = existing.get('agent_local_llm') or {}
+                    local_llm['previous'] = existing_local.get('previous') if existing_local.get('profile') == 'tuned' else (existing_local or None)
+        except Exception:
+            pass
     elif args.voice_agent and args.agent_llm_url:
         local_llm = None
     allowed = sorted(set(allowed + previous.get('allowed_origins', [])))
