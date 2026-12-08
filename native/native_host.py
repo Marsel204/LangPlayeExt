@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Linux native-messaging launcher. Browser input cannot select executables."""
-import fcntl
+"""LinguaPlay native-messaging launcher. Browser input cannot select executables."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,61 @@ import subprocess
 import sys
 import time
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+
+@contextmanager
+def _exclusive_lock(path):
+    with path.open('a+b') as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            fd = lock.fileno()
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        try:
+            yield lock
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            elif msvcrt is not None:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+
+
+def _detached_popen_kwargs():
+    if sys.platform == 'win32':
+        flags = (
+            getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+            | getattr(subprocess, 'DETACHED_PROCESS', 0)
+            | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        return {'creationflags': flags, 'close_fds': True}
+    return {'start_new_session': True, 'close_fds': True}
+
+
+def _is_executable(path):
+    p = Path(path)
+    return p.is_file() and (sys.platform == 'win32' or os.access(p, os.X_OK))
 
 
 def read_message(stream):
@@ -51,8 +106,7 @@ def ensure_server(config):
     port = config['port']
     state = Path(config['state_dir'])
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (state / f'server-{port}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _exclusive_lock(state / f'server-{port}.lock'):
         if is_ready(port):
             return {'success': True, 'started': False}
         # Server.py otherwise selects another port when occupied. The extension
@@ -72,13 +126,13 @@ def ensure_server(config):
         env['PATH'] = config['runtime_path']
         # Parser dependencies live beside the selected backend, outside system
         # Python. Preserve the venv symlink path so Python activates the venv.
-        server_python = server.parent / '.venv/bin/python'
-        python_path = str(server_python) if server_python.is_file() and os.access(server_python, os.X_OK) else config['python_path']
+        server_python = server.parent / ('.venv/Scripts/python.exe' if sys.platform == 'win32' else '.venv/bin/python')
+        python_path = str(server_python) if _is_executable(server_python) else config['python_path']
         with (state / 'server.log').open('ab') as log:
             process = subprocess.Popen(
                 [python_path, '-u', str(server), '--host', '127.0.0.1', '--port', str(port)],
                 cwd=server.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True, close_fds=True, env=env,
+                env=env, **_detached_popen_kwargs(),
             )
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -110,10 +164,9 @@ def ensure_voice_agent(config, config_path=None):
     port = config.get('agent_port', 8787)
     state = Path(config['state_dir'])
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (state / f'agent-{port}.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _exclusive_lock(state / f'agent-{port}.lock'):
         if config_path is not None:
-            config = json.loads(config_path.read_text())
+            config = json.loads(config_path.read_text(encoding='utf-8'))
         if is_agent_ready(port):
             return {'success': True, 'started': False}
         with socket.socket() as probe:
@@ -126,7 +179,7 @@ def ensure_voice_agent(config, config_path=None):
         if not service_path.is_file():
             raise RuntimeError('The Live Voice Agent service is not configured. Reinstall with native/install_host.py --voice-agent.')
         python_path = config.get('agent_python_path') or config['python_path']
-        if not Path(python_path).is_file() or not os.access(python_path, os.X_OK):
+        if not _is_executable(python_path):
             raise RuntimeError(f'Voice agent Python runtime not found: {python_path}')
         cmd = [python_path, '-u', str(service_path), '--host', '127.0.0.1', '--port', str(port)]
         local_llm = config.get('agent_local_llm')
@@ -139,7 +192,7 @@ def ensure_voice_agent(config, config_path=None):
                     raise RuntimeError('The local model needs verification. Use Download model in Settings.')
                 executable = installed_llama(config)
                 if not executable:
-                    raise RuntimeError('llama-server is unavailable. Install it and update the Linux helper.')
+                    raise RuntimeError('llama-server is unavailable. Install it and update the local helper.')
                 model_port = available_model_port(model_port, port)
             cmd += ['--local-model', local_llm['model'], '--llama-server', executable,
                     '--llama-port', str(model_port)]
@@ -155,11 +208,11 @@ def ensure_voice_agent(config, config_path=None):
         if config.get('agent_no_audio'):
             cmd.append('--no-audio')
         env = os.environ.copy()
-        env['PATH'] = config.get('runtime_path', env.get('PATH', os.defpath))
+        env['PATH'] = config.get('agent_runtime_path') or config.get('runtime_path', env.get('PATH', os.defpath))
         with (state / 'voice-agent.log').open('ab') as log:
             process = subprocess.Popen(
                 cmd, cwd=service_path.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True, close_fds=True, env=env,
+                env=env, **_detached_popen_kwargs(),
             )
         deadline = time.monotonic() + (110 if local_llm else 25)
         while time.monotonic() < deadline:
@@ -178,9 +231,15 @@ def ensure_voice_agent(config, config_path=None):
 
 
 def main():
+    if sys.platform == 'win32' and msvcrt is not None:
+        try:
+            msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+            msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+        except OSError:
+            pass
     try:
         config_path = Path(__file__).with_name('config.json')
-        config = json.loads(config_path.read_text())
+        config = json.loads(config_path.read_text(encoding='utf-8'))
         origin = sys.argv[1].rstrip('/') + '/' if len(sys.argv) > 1 else ''
         if origin not in config['allowed_origins']:
             raise ValueError('This extension is not allowed to start the local server')

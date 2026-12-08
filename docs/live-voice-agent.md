@@ -14,17 +14,24 @@ LinguaPlay includes an optional lean local Live Voice Agent (`native/voice_agent
 
 ## Quick Start
 
-### Use LinguaPlay's fine-tuned voice model on Linux
+### 1-Click Setup (Linux and Windows)
 
-The optional [LinguaPlay Qwen3 4B v6 local model](https://github.com/Marsel204/LangPlayeExt/releases/tag/voice-model-qwen3-4b-v6) serves Japanese tutoring, vocabulary commands, translations, glosses, song metadata, and offline study locally. It is a Q4_K_M GGUF based on [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507). The download is 2.50 GB. Use a Linux host with at least 8 GB RAM or a supported GPU. CPU latency depends on available memory and compute.
+The optional [LinguaPlay Qwen3 4B v6 local model](https://github.com/Marsel204/LangPlayeExt/releases/tag/voice-model-qwen3-4b-v6) serves Japanese tutoring, vocabulary commands, translations, glosses, song metadata, and offline study locally. It is a Q4_K_M GGUF based on [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507). The download is 2.50 GB. Use a Linux or Windows host with at least 8 GB RAM or a supported GPU. CPU latency depends on available memory and compute.
 
-**1-click Linux setup (recommended on a fresh laptop):** open **Settings → AI tutor → Live voice agent → Fine-tuned local model**, click **Download 1-click setup**, and run the downloaded script once in a terminal (no administrator access needed):
+**1-click setup (recommended on a fresh laptop — no administrator access needed):** open **Settings → AI tutor → Live voice agent → Fine-tuned local model**, click **Download 1-click setup**, and run the downloaded script once:
 
-```bash
-bash ~/Downloads/langplay-local-ai-setup.sh
-```
+- **Linux:**
+  ```bash
+  bash ~/Downloads/langplay-local-ai-setup.sh
+  ```
+- **Windows:** double-click `langplay-local-ai-setup.cmd` in your Downloads folder (or run it once in PowerShell):
+  ```powershell
+  & "$env:USERPROFILE\Downloads\langplay-local-ai-setup.cmd"
+  ```
 
-The script automatically installs prebuilt `llama-server`, the isolated voice Python runtime (`numpy`, `onnxruntime`, `faster-whisper`, `piper-tts[ja]`), Silero VAD + Piper EN/JA voices, and the SHA-256 verified LinguaPlay v6 GGUF under `~/.local/share/linguaplay`, and registers your exact Chrome/Chromium extension ID. Add `--no-audio` if you only want local text AI (translations, glosses, song ID, breakdowns, and Study Chat) without mic/TTS packages. Then click **Refresh status**, pick **Hybrid** or **All AI features locally**, click **Save Settings**, and click **Test Agent**.
+The script automatically installs prebuilt `llama-server`, an isolated voice Python runtime (auto-bootstrapping user-local `uv` + Python 3.12 if Python or `venv` is missing, plus `sounddevice` on Windows), Silero VAD + Piper EN/JA voices, and the SHA-256 verified LinguaPlay v6 GGUF under `~/.local/share/linguaplay` (Linux) or `%LOCALAPPDATA%\LinguaPlay` (Windows), and registers your exact Chrome/Chromium/Edge/Brave extension ID. Add `--no-audio` if you only want local text AI (translations, glosses, song ID, breakdowns, and Study Chat) without mic/TTS packages, or `--vulkan` for a Vulkan GPU build of `llama-server`. Then click **Refresh status**, pick **Hybrid** or **All AI features locally**, click **Save Settings**, and click **Test Agent**.
+
+### Use LinguaPlay's fine-tuned voice model manually
 
 For manual installation, install a `llama-server` build with Jinja tool calling and make it available on your terminal's PATH. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Install or update the [Linux on-demand launcher](#4-optional-linux-on-demand-launcher) once, then reload the extension.
 

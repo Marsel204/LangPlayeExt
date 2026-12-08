@@ -1147,6 +1147,156 @@ http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_for
                 f'Invalidated commit_id must not emit paused/Standby after resume: {events}',
             )
 
+    def test_sounddevice_backend_captures_speaks_and_aborts_without_pipewire(self):
+        import types
+        class _FakeArray:
+            def __init__(self, values):
+                self.values = list(values)
+            def copy(self):
+                return _FakeArray(self.values)
+            def astype(self, _dtype):
+                return _FakeArray([float(v) for v in self.values])
+            def __truediv__(self, denom):
+                return _FakeArray([v / denom for v in self.values])
+            def __mul__(self, other):
+                return _FakeArray([a * b for a, b in zip(self.values, other.values)])
+            def __len__(self):
+                return len(self.values)
+            def tobytes(self):
+                return struct.pack(f'<{len(self.values)}h', *[int(v) for v in self.values])
+
+        class _FakeNP:
+            int16 = int
+            float32 = float
+            @staticmethod
+            def frombuffer(raw, dtype=int):
+                return _FakeArray(struct.unpack(f'<{len(raw) // 2}h', raw))
+            @staticmethod
+            def asarray(values, dtype=int):
+                return values if isinstance(values, _FakeArray) else _FakeArray(values)
+            @staticmethod
+            def concatenate(arrays):
+                merged = []
+                for a in arrays:
+                    merged.extend(a.values)
+                return _FakeArray(merged)
+            @staticmethod
+            def mean(arr):
+                return sum(arr.values) / max(1, len(arr.values))
+            @staticmethod
+            def sqrt(val):
+                return val ** 0.5
+            @staticmethod
+            def log10(val):
+                import math
+                return math.log10(val)
+
+        loud_frame = struct.pack('<512h', *([12000] * 512))
+        stop_capture = threading.Event()
+        read_count = 0
+        out_chunks = []
+        out_state = {'started': 0, 'stopped': 0, 'aborted': 0, 'closed': 0}
+
+        class _FakeRawInputStream:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.closed = False
+            def start(self):
+                pass
+            def read(self, frames):
+                nonlocal read_count
+                read_count += 1
+                if read_count == 10:
+                    audio.commit_and_pause()
+                if read_count <= 11:
+                    return loud_frame, False
+                stop_capture.wait(timeout=3.0)
+                raise RuntimeError('stream closed')
+            def abort(self):
+                stop_capture.set()
+            def close(self):
+                self.closed = True
+
+        class _FakeRawOutputStream:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+            def start(self):
+                out_state['started'] += 1
+            def write(self, data):
+                out_chunks.append(bytes(data))
+            def stop(self):
+                out_state['stopped'] += 1
+            def abort(self):
+                out_state['aborted'] += 1
+            def close(self):
+                out_state['closed'] += 1
+
+        fake_sd = types.SimpleNamespace(
+            RawInputStream=_FakeRawInputStream,
+            RawOutputStream=_FakeRawOutputStream,
+        )
+
+        class _FakeVAD:
+            def step(self, _f32):
+                return 0.95
+            def reset(self):
+                pass
+
+        class _FakeChunk:
+            sample_rate = 22050
+            audio_int16_array = _FakeArray([1000] * 3000)
+
+        class _FakeVoice:
+            def synthesize(self, _text):
+                yield _FakeChunk()
+
+        events = []
+        audio = svc.LeanAudioEngine(
+            models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=1,
+            vad_threshold=0.5, noise_gate_db=-60.0, end_pause_ms=1100,
+            barge_in_boost=2.0, allow_barge_in=True,
+            on_event=lambda ev, **_kw: events.append(ev),
+            on_utterance=lambda *_a: None,
+            on_barge_in=lambda: None,
+            get_stt_prompt=lambda: '',
+            get_epoch=lambda: 1,
+        )
+        audio._audio_backend = 'sounddevice'
+        audio._sd = fake_sd
+        audio._np = _FakeNP
+        audio._vad = _FakeVAD()
+        audio._tts = _FakeVoice()
+        audio._tts_sr = 22050
+        audio.running.set()
+        audio.paused.clear()
+
+        # Verify sounddevice capture + commit_and_pause works without spawning PipeWire subprocesses
+        with unittest.mock.patch.object(svc.subprocess, 'Popen', side_effect=AssertionError('PipeWire must not run on sounddevice backend')):
+            cap_t = threading.Thread(target=audio._capture_loop, daemon=True)
+            cap_t.start()
+            epoch, pcm, commit_id = audio._utterance_q.get(timeout=3.0)
+            audio.shutdown()
+            cap_t.join(timeout=3.0)
+
+            self.assertEqual(epoch, 1)
+            self.assertGreater(len(pcm), 512)
+            self.assertGreater(commit_id, 0)
+
+            # Verify TTS playback writes chunked int16 PCM to RawOutputStream and stops cleanly
+            audio.speak_clause('Hello world')
+            audio.finish_speaking()
+            self.assertEqual(out_state['started'], 1)
+            self.assertEqual(out_state['stopped'], 1)
+            self.assertEqual(out_state['closed'], 1)
+            self.assertEqual(sum(len(c) for c in out_chunks), 3000 * 2)
+            self.assertGreaterEqual(len(out_chunks), 2, 'Large audio should be written in chunks for responsive barge-in')
+
+            # Verify stop_speaking aborts active playback stream immediately
+            audio.begin_speaking()
+            audio.stop_speaking()
+            self.assertEqual(out_state['aborted'], 1)
+            self.assertFalse(audio._speaking.is_set())
+
 
 if __name__ == '__main__':
     unittest.main()

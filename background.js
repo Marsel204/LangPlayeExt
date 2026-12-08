@@ -1495,8 +1495,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       chrome.runtime.sendNativeMessage('com.linguaplay.server', { action: voiceModelActions[request.action] }, result => {
         const error = chrome.runtime.lastError;
         if (error || /Invalid startup request/.test(result?.error || '')) {
-          sendResponse({ success: false, setupRequired: true, error: 'Install or update the Linux voice-agent helper.' });
-        } else sendResponse(result || { success: false, error: 'The Linux helper did not respond.' });
+          sendResponse({ success: false, setupRequired: true, error: 'Install or update the local voice-agent helper using Download 1-click setup.' });
+        } else sendResponse(result || { success: false, error: 'The local helper did not respond.' });
       });
       return true;
     } catch (error) {
@@ -2161,7 +2161,7 @@ function startLocalVoiceAgent(endpoint) {
         chrome.runtime.sendNativeMessage('com.linguaplay.server', { action: 'ensure_voice_agent', port: endpoint.port }, result => {
           const error = chrome.runtime.lastError;
           if (error) {
-            resolve({ success: false, error: 'Linux launcher is not configured for Live Voice Agent. Start native/voice_agent_service.py or install the launcher.' });
+            resolve({ success: false, error: 'Local launcher is not configured for Live Voice Agent. Use Download 1-click setup in Settings or start native/voice_agent_service.py.' });
           } else {
             resolve(result || { success: false, error: 'No response from local launcher' });
           }
