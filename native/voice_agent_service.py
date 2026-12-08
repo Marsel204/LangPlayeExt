@@ -1467,7 +1467,7 @@ class LeanAudioEngine:
         barge_in_boost: float,
         allow_barge_in: bool,
         on_event: Callable[..., None],
-        on_utterance: Callable[[str, int], None],
+        on_utterance: Callable[..., None],
         on_barge_in: Callable[[], None],
         get_stt_prompt: Callable[[], str],
         get_epoch: Callable[[], int],
@@ -1490,6 +1490,10 @@ class LeanAudioEngine:
         self.running = threading.Event()
         self.paused = threading.Event()
         self.paused.set()  # Stay paused until an extension client activates listening
+        self._commit_lock = threading.Lock()
+        self._commit_requested = threading.Event()
+        self._commit_seq = 0
+        self._active_commit = 0
         self._speak_lock = threading.Lock()
         self._play_proc: subprocess.Popen[bytes] | None = None
         self._speaking = threading.Event()
@@ -1644,7 +1648,10 @@ class LeanAudioEngine:
             except queue.Empty:
                 break
 
-    def set_listening(self, enabled: bool) -> None:
+    def set_listening(self, enabled: bool, *, detail: str = "Mic muted") -> None:
+        with self._commit_lock:
+            self._commit_requested.clear()
+            self._active_commit = 0
         if enabled:
             if not self.is_audio_available:
                 self.paused.set()
@@ -1656,7 +1663,35 @@ class LeanAudioEngine:
             self.paused.set()
             self.drain_queued_utterances()
             self.stop_speaking()
-            self.on_event({"type": "state", "state": "paused", "detail": "Mic muted"})
+            self.on_event({"type": "state", "state": "paused", "detail": detail})
+
+    def is_commit_active(self, commit_id: int) -> bool:
+        with self._commit_lock:
+            return commit_id > 0 and self._active_commit == commit_id
+
+    def can_process_utterance(self, commit_id: int) -> bool:
+        if commit_id > 0:
+            return self.is_commit_active(commit_id)
+        return not self.paused.is_set()
+
+    def finish_commit(self, commit_id: int) -> None:
+        with self._commit_lock:
+            if commit_id > 0 and self._active_commit == commit_id:
+                self._active_commit = 0
+
+    def commit_and_pause(self) -> None:
+        if not self.is_audio_available:
+            with self._commit_lock:
+                self._commit_requested.clear()
+                self._active_commit = 0
+            self.paused.set()
+            self.on_event({"type": "state", "state": "paused", "detail": "Standby"})
+            return
+        with self._commit_lock:
+            self._commit_seq += 1
+            self._active_commit = self._commit_seq
+            self._commit_requested.set()
+        self.paused.set()
 
     def begin_speaking(self) -> None:
         cmd = [
@@ -1750,8 +1785,12 @@ class LeanAudioEngine:
             item = self._utterance_q.get()
             if item is None:
                 break
-            epoch, pcm = item
-            if self.paused.is_set() or epoch != self.get_epoch():
+            if len(item) == 3:
+                epoch, pcm, commit_id = item
+            else:
+                epoch, pcm = item
+                commit_id = 0
+            if epoch != self.get_epoch() or not self.can_process_utterance(commit_id):
                 continue
             self.on_event({"type": "state", "state": "thinking", "detail": "Transcribing..."}, expected_epoch=epoch)
             arr = pcm.astype(np.float32) / 32768.0
@@ -1768,18 +1807,24 @@ class LeanAudioEngine:
                 initial_prompt=prompt,
             )
             text = " ".join(s.text.strip() for s in segs).strip()
-            if self.paused.is_set() or epoch != self.get_epoch():
+            if epoch != self.get_epoch() or not self.can_process_utterance(commit_id):
                 continue
             if not text or is_noise_hallucination(text):
-                if not self.paused.is_set():
+                if commit_id:
+                    self.finish_commit(commit_id)
+                    self.on_event({"type": "state", "state": "paused", "detail": "Standby"}, expected_epoch=epoch)
+                elif not self.paused.is_set():
                     self.on_event({"type": "state", "state": "listening", "detail": "Listening..."}, expected_epoch=epoch)
                 continue
             if is_stop_command(text):
                 self.on_barge_in()
-                if not self.paused.is_set():
+                if commit_id:
+                    self.finish_commit(commit_id)
+                    self.on_event({"type": "state", "state": "paused", "detail": "Standby"}, expected_epoch=epoch)
+                elif not self.paused.is_set():
                     self.on_event({"type": "state", "state": "listening", "detail": "Listening..."}, expected_epoch=epoch)
                 continue
-            self.on_utterance(text, epoch)
+            self.on_utterance(text, epoch, commit_id)
 
     def _capture_loop(self) -> None:
         np = self._np
@@ -1841,6 +1886,23 @@ class LeanAudioEngine:
                 self._vad.reset()
                 continue
             if self.paused.is_set():
+                commit_id = 0
+                with self._commit_lock:
+                    if self._commit_requested.is_set():
+                        self._commit_requested.clear()
+                        commit_id = self._active_commit
+                if commit_id:
+                    if in_speech and speech_frames and self.get_epoch() == speech_epoch:
+                        full_audio = np.concatenate(speech_frames)
+                        self.drain_queued_utterances()
+                        self._utterance_q.put((speech_epoch, full_audio, commit_id))
+                    elif consec_speech >= 2 and pre_roll:
+                        full_audio = np.concatenate(list(pre_roll))
+                        self.drain_queued_utterances()
+                        self._utterance_q.put((cur_epoch, full_audio, commit_id))
+                    else:
+                        self.finish_commit(commit_id)
+                        self.on_event({"type": "state", "state": "paused", "detail": "Standby"})
                 pre_roll.clear()
                 in_speech = False
                 speech_frames.clear()
@@ -1924,7 +1986,7 @@ class LeanAudioEngine:
                     consec_speech = 0
                     self._vad.reset()
                     self.drain_queued_utterances()
-                    self._utterance_q.put((speech_epoch, full_audio))
+                    self._utterance_q.put((speech_epoch, full_audio, 0))
 
     def shutdown(self) -> None:
         self.running.clear()
@@ -2180,18 +2242,18 @@ class VoiceAgentServer:
             return None
         return box.get("result")
 
-    def _handle_utterance_async(self, text: str, epoch: int | None = None) -> None:
+    def _handle_utterance_async(self, text: str, epoch: int | None = None, commit_id: int = 0) -> None:
         target_epoch = self._get_epoch() if epoch is None else epoch
-        threading.Thread(target=self._run_utterance_worker, args=(text, target_epoch), daemon=True).start()
+        threading.Thread(target=self._run_utterance_worker, args=(text, target_epoch, commit_id), daemon=True).start()
 
-    def _run_utterance_worker(self, text: str, epoch: int) -> None:
+    def _run_utterance_worker(self, text: str, epoch: int, commit_id: int = 0) -> None:
         with self._turn_lock:
             turn_cancel = threading.Event()
             with self._epoch_lock:
                 turn_owner = self._owner
                 if epoch != self._session_epoch or turn_owner is None:
                     return
-                if self._audio and self._audio.paused.is_set():
+                if self._audio and not self._audio.can_process_utterance(commit_id):
                     return
                 self._active_turn_cancel = turn_cancel
             self._emit_owner_threadsafe(
@@ -2231,6 +2293,8 @@ class VoiceAgentServer:
             finally:
                 if turn_cancel.is_set() and self._audio:
                     self._audio.stop_speaking()
+                if commit_id and self._audio:
+                    self._audio.finish_commit(commit_id)
                 with self._epoch_lock:
                     if self._active_turn_cancel is turn_cancel:
                         self._active_turn_cancel = None
@@ -2242,7 +2306,7 @@ class VoiceAgentServer:
                     next_state = "error"
                     next_detail = self._audio._capture_error or "Audio capture unavailable"
                 elif self._audio.paused.is_set():
-                    next_state, next_detail = "paused", "Mic muted"
+                    next_state, next_detail = "paused", ("Standby" if commit_id else "Mic muted")
                 else:
                     next_state, next_detail = "listening", "Listening..."
             else:
@@ -2524,11 +2588,26 @@ class VoiceAgentServer:
         elif mtype == "cmd":
             cmd = msg.get("cmd")
             if cmd in {"start", "resume"}:
+                was_owner = writer is self._owner
                 await self._claim_owner(writer)
+                if was_owner and self._active_turn_cancel is not None:
+                    self._interrupt_turn(invalidate_session=False)
                 if self._audio:
                     self._audio.set_listening(True)
                 else:
                     await self._send_to_owner({"type": "state", "state": "listening", "detail": "Listening..."})
+            elif cmd == "standby":
+                await self._claim_owner(writer)
+                if self._audio:
+                    self._audio.set_listening(False, detail="Standby")
+                else:
+                    await self._send_to_owner({"type": "state", "state": "paused", "detail": "Standby"})
+            elif cmd == "commit_and_pause":
+                if writer is self._owner:
+                    if self._audio:
+                        self._audio.commit_and_pause()
+                    else:
+                        await self._send_to_owner({"type": "state", "state": "paused", "detail": "Standby"})
             elif cmd == "pause":
                 if writer is self._owner:
                     self._interrupt_turn(invalidate_session=True)

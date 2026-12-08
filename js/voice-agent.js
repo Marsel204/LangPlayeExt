@@ -94,7 +94,69 @@
     return { ok: false, result: `Unsupported tool: ${String(name)}` };
   }
 
-  function formatVoiceStateLabel(state) {
+  const VOICE_TRIGGER_MODES = Object.freeze(['always', 'push_to_talk', 'toggle_key']);
+  const DEFAULT_VOICE_TRIGGER_MODE = 'always';
+  const DEFAULT_VOICE_TRIGGER_KEY = 'KeyV';
+
+  const TRIGGER_KEY_LABELS = Object.freeze({
+    Space: 'Space',
+    Backquote: '`',
+    Tab: 'Tab',
+    CapsLock: 'Caps Lock',
+    AltLeft: 'Left Alt',
+    AltRight: 'Right Alt',
+    ControlLeft: 'Left Ctrl',
+    ControlRight: 'Right Ctrl',
+    ShiftLeft: 'Left Shift',
+    ShiftRight: 'Right Shift',
+    Minus: '-',
+    Equal: '=',
+    BracketLeft: '[',
+    BracketRight: ']',
+    Backslash: '\\',
+    Semicolon: ';',
+    Quote: "'",
+    Comma: ',',
+    Period: '.',
+    Slash: '/'
+  });
+
+  const MODIFIER_TRIGGER_CODES = new Set([
+    'AltLeft', 'AltRight', 'ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight'
+  ]);
+
+  function normalizeVoiceTriggerMode(raw) {
+    return VOICE_TRIGGER_MODES.includes(raw) ? raw : DEFAULT_VOICE_TRIGGER_MODE;
+  }
+
+  function normalizeVoiceTriggerKey(raw) {
+    if (typeof raw !== 'string') return DEFAULT_VOICE_TRIGGER_KEY;
+    const code = raw.trim();
+    if (/^(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2]))$/.test(code)) return code;
+    if (Object.prototype.hasOwnProperty.call(TRIGGER_KEY_LABELS, code)) return code;
+    return DEFAULT_VOICE_TRIGGER_KEY;
+  }
+
+  function formatVoiceTriggerKey(raw) {
+    const code = normalizeVoiceTriggerKey(raw);
+    if (code.startsWith('Key')) return code.slice(3);
+    if (code.startsWith('Digit')) return code.slice(5);
+    return TRIGGER_KEY_LABELS[code] || code;
+  }
+
+  function matchesVoiceTriggerEvent(event, triggerCode) {
+    if (!event || typeof event.code !== 'string') return false;
+    const target = normalizeVoiceTriggerKey(triggerCode);
+    if (event.code !== target) return false;
+    if (MODIFIER_TRIGGER_CODES.has(target)) return true;
+    return !event.ctrlKey && !event.metaKey && !event.altKey;
+  }
+
+  function formatVoiceStateLabel(state, options = null) {
+    if (state === 'paused' && options && options.triggerMode && options.triggerMode !== 'always') {
+      const keyLabel = formatVoiceTriggerKey(options.triggerKey);
+      return options.triggerMode === 'push_to_talk' ? `Hold ${keyLabel}` : `Press ${keyLabel}`;
+    }
     switch (state) {
       case 'connecting': return 'Connecting…';
       case 'starting': return 'Starting…';
@@ -109,6 +171,13 @@
   }
 
   const api = Object.freeze({
+    VOICE_TRIGGER_MODES,
+    DEFAULT_VOICE_TRIGGER_MODE,
+    DEFAULT_VOICE_TRIGGER_KEY,
+    normalizeVoiceTriggerMode,
+    normalizeVoiceTriggerKey,
+    formatVoiceTriggerKey,
+    matchesVoiceTriggerEvent,
     buildVoiceContextPayload,
     executeVoiceToolCall,
     formatVoiceStateLabel

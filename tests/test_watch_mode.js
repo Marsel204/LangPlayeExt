@@ -97,3 +97,46 @@ test('returning to Song can start a new explicit lookup while an old mode lookup
   assert.equal(pending.length,2,'A request for the previous source cannot block the new lyrics workflow');
   pending.forEach(finish=>finish({success:false,error:'Fixture finished'}));await flush();
 });
+
+test('Auto classifies long (>10m) anime episodes as Episode and skips song lyrics lookups', async () => {
+  const h = await create({}, {
+    fetch: async () => response({}, '', false),
+    message: request => request.action === 'FETCH_LRCLIB_LYRICS' ? {success: true, trackName: 'Wrong Song', syncedLyrics: '[00:00.00]間違った歌詞'} : undefined
+  });
+  h.navigate('ep24');
+  h.video.duration = 1440; // 24-minute TV anime episode
+  h.document.title = 'Frieren - Episode 1 - YouTube';
+  await h.checkAndInitVideo();
+  await flush();
+  assert.equal(h.messages.some(m => m.action === 'FETCH_LRCLIB_LYRICS'), false, 'Long episode must never trigger song lyrics search');
+  assert.equal(h.timeline().length, 0);
+  await h.click('linguaplay-jimaku-btn');
+  assert.equal(h.elements.get('lp-episode-sources').hidden, false);
+  assert.equal(h.elements.get('lp-song-sources').hidden, true);
+  assert.match(h.elements.get('lp-watch-mode-status').textContent, /Auto \(Episode\)/);
+});
+
+test('Auto classifies Official Music Videos as Song, loads synced lyrics immediately, and resists ASR-only non-ja', async () => {
+  const h = await create({}, {
+    fetch: async () => response({}, '', false),
+    message: request => request.action === 'FETCH_LRCLIB_LYRICS'
+      ? {success: true, trackName: '雪の音', artistName: 'Novelbright', syncedLyrics: '[00:00.00]雪の音に耳を澄まして'}
+      : undefined
+  });
+  h.navigate('mv1');
+  h.video.duration = 228; // 3:48 music video
+  h.document.title = 'Novelbright - 雪の音 [Official Music Video] - YouTube';
+  // Simulate YouTube ASR falsely reporting English on Japanese singing before init
+  h.window.dispatchEvent({ type: 'LINGUAPLAY_AUDIO_STATE', detail: { videoId: 'mv1', status: 'non-ja', lang: 'en', source: 'asr-track' } });
+  await h.checkAndInitVideo();
+  await flush();
+  assert.equal(h.timeline()[0]?.text, '雪の音に耳を澄まして');
+  // Late ASR-only non-ja event must not wipe loaded Japanese song lyrics
+  h.window.dispatchEvent({ type: 'LINGUAPLAY_AUDIO_STATE', detail: { videoId: 'mv1', status: 'non-ja', lang: 'en', source: 'asr-track' } });
+  await flush();
+  assert.equal(h.timeline()[0]?.text, '雪の音に耳を澄まして');
+  await h.click('linguaplay-jimaku-btn');
+  assert.equal(h.elements.get('lp-song-sources').hidden, false);
+  assert.equal(h.elements.get('lp-episode-sources').hidden, true);
+  assert.match(h.elements.get('lp-watch-mode-status').textContent, /Auto \(Song\)/);
+});
