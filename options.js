@@ -167,7 +167,19 @@ document.addEventListener('DOMContentLoaded', () => {
   const autoStartServer = document.getElementById('auto-start-server');
   const voiceAgentUrl = document.getElementById('voice-agent-url');
   const voiceAgentAutoPause = document.getElementById('voice-agent-autopause');
+  const voiceAgentTriggerMode = document.getElementById('voice-agent-trigger-mode');
+  const voiceAgentTriggerKeyField = document.getElementById('voice-agent-trigger-key-field');
+  const voiceAgentTriggerKeyInput = document.getElementById('voice-agent-trigger-key');
+  const voiceAgentTriggerKeyBtn = document.getElementById('voice-agent-trigger-key-btn');
+  const voiceAgentTriggerKeyReset = document.getElementById('voice-agent-trigger-key-reset');
+  const voiceAgentTriggerKeyHelp = document.getElementById('voice-agent-trigger-key-help');
   const voiceAgentAutoStart = document.getElementById('voice-agent-autostart');
+  const voiceAgentHelper = globalThis.LinguaPlayVoiceAgent || {};
+  const normalizeTriggerMode = voiceAgentHelper.normalizeVoiceTriggerMode || (v => ['always', 'push_to_talk', 'toggle_key'].includes(v) ? v : 'always');
+  const normalizeTriggerKey = voiceAgentHelper.normalizeVoiceTriggerKey || (v => (typeof v === 'string' && v.trim()) ? v.trim() : 'KeyV');
+  const formatTriggerKey = voiceAgentHelper.formatVoiceTriggerKey || (v => String(v || 'KeyV').replace(/^Key/, ''));
+  let voiceAgentTriggerKeyCode = 'KeyV';
+  let capturingVoiceTriggerKey = false;
   const localAiMode = document.getElementById('local-ai-mode');
   const localAiModes = ['voice_only', 'hybrid', 'all'];
   const testVoiceAgentBtn = document.getElementById('test-voice-agent-btn');
@@ -303,6 +315,8 @@ document.addEventListener('DOMContentLoaded', () => {
     'linguaplay_auto_start_server',
     'linguaplay_voice_agent_url',
     'linguaplay_voice_agent_autopause',
+    'linguaplay_voice_agent_trigger_mode',
+    'linguaplay_voice_agent_trigger_key',
     'linguaplay_voice_agent_autostart',
     'linguaplay_local_ai_mode',
     'linguaplay_anki_deck',
@@ -326,6 +340,9 @@ document.addEventListener('DOMContentLoaded', () => {
     autoStartServer.checked = res.linguaplay_auto_start_server !== false;
     if (voiceAgentUrl && res.linguaplay_voice_agent_url) voiceAgentUrl.value = res.linguaplay_voice_agent_url;
     if (voiceAgentAutoPause) voiceAgentAutoPause.checked = res.linguaplay_voice_agent_autopause !== false;
+    if (voiceAgentTriggerMode) voiceAgentTriggerMode.value = normalizeTriggerMode(res.linguaplay_voice_agent_trigger_mode);
+    voiceAgentTriggerKeyCode = normalizeTriggerKey(res.linguaplay_voice_agent_trigger_key);
+    syncVoiceTriggerUi();
     if (voiceAgentAutoStart) voiceAgentAutoStart.checked = res.linguaplay_voice_agent_autostart === true;
     if (localAiMode) localAiMode.value = localAiModes.includes(res.linguaplay_local_ai_mode) ? res.linguaplay_local_ai_mode : 'voice_only';
     if (res.linguaplay_anki_deck) ankiDeck.value = res.linguaplay_anki_deck;
@@ -394,7 +411,9 @@ document.addEventListener('DOMContentLoaded', () => {
   function formState() {
     return JSON.stringify([routerUrl.value.trim(), routerKey.value.trim(), routerModel.value.trim(), routerEffort.value, routerTokenBudget.value.trim(),
       serverUrl.value.trim(), autoStartServer.checked,
-      voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787', voiceAgentAutoPause ? voiceAgentAutoPause.checked : true, voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
+      voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787', voiceAgentAutoPause ? voiceAgentAutoPause.checked : true,
+      voiceAgentTriggerMode ? voiceAgentTriggerMode.value : 'always', voiceAgentTriggerKeyCode,
+      voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
       localAiMode ? localAiMode.value : 'voice_only',
       ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
       jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked, readCardSettingsFromForm()]);
@@ -454,6 +473,82 @@ document.addEventListener('DOMContentLoaded', () => {
   for (const field of [serverUrl, voiceAgentUrl, ankiDeck, ankiConnectUrl]) {
     if (field) field.addEventListener('input', formChanged);
   }
+  function syncVoiceTriggerUi() {
+    const mode = voiceAgentTriggerMode ? normalizeTriggerMode(voiceAgentTriggerMode.value) : 'always';
+    const keyEnabled = mode !== 'always';
+    if (voiceAgentTriggerKeyInput) {
+      voiceAgentTriggerKeyInput.value = capturingVoiceTriggerKey ? 'Press a key…' : formatTriggerKey(voiceAgentTriggerKeyCode);
+      voiceAgentTriggerKeyInput.disabled = !keyEnabled;
+    }
+    if (voiceAgentTriggerKeyBtn) {
+      voiceAgentTriggerKeyBtn.disabled = !keyEnabled;
+      voiceAgentTriggerKeyBtn.textContent = capturingVoiceTriggerKey ? 'Cancel' : 'Change key';
+    }
+    if (voiceAgentTriggerKeyReset) {
+      voiceAgentTriggerKeyReset.disabled = !keyEnabled || voiceAgentTriggerKeyCode === 'KeyV';
+    }
+    if (voiceAgentTriggerKeyField?.classList) {
+      if (keyEnabled) voiceAgentTriggerKeyField.classList.remove('is-muted');
+      else voiceAgentTriggerKeyField.classList.add('is-muted');
+    }
+    if (voiceAgentTriggerKeyHelp && !capturingVoiceTriggerKey) {
+      voiceAgentTriggerKeyHelp.textContent = keyEnabled
+        ? 'Click Change key, then press any key (Esc cancels). Ignored while typing in inputs.'
+        : 'Switch Voice trigger mode above to push-to-talk or key toggle to use a trigger key.';
+    }
+  }
+
+  function stopCapturingVoiceTriggerKey() {
+    if (!capturingVoiceTriggerKey) return;
+    capturingVoiceTriggerKey = false;
+    syncVoiceTriggerUi();
+  }
+
+  if (voiceAgentTriggerMode) {
+    voiceAgentTriggerMode.addEventListener('change', () => {
+      stopCapturingVoiceTriggerKey();
+      syncVoiceTriggerUi();
+      formChanged();
+    });
+  }
+  if (voiceAgentTriggerKeyBtn) {
+    voiceAgentTriggerKeyBtn.addEventListener('click', () => {
+      capturingVoiceTriggerKey = !capturingVoiceTriggerKey;
+      syncVoiceTriggerUi();
+      if (capturingVoiceTriggerKey && voiceAgentTriggerKeyHelp) {
+        voiceAgentTriggerKeyHelp.textContent = 'Press the key you want to trigger Live Voice (Esc cancels)…';
+      }
+    });
+  }
+  if (voiceAgentTriggerKeyReset) {
+    voiceAgentTriggerKeyReset.addEventListener('click', () => {
+      stopCapturingVoiceTriggerKey();
+      if (voiceAgentTriggerKeyCode !== 'KeyV') {
+        voiceAgentTriggerKeyCode = 'KeyV';
+        syncVoiceTriggerUi();
+        formChanged();
+      }
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (!capturingVoiceTriggerKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      stopCapturingVoiceTriggerKey();
+      return;
+    }
+    const normalized = normalizeTriggerKey(e.code);
+    if (normalized !== e.code) {
+      if (voiceAgentTriggerKeyHelp) voiceAgentTriggerKeyHelp.textContent = 'Unsupported key. Pick a letter, digit, Space, Backquote, F1–F12, or modifier key.';
+      return;
+    }
+    voiceAgentTriggerKeyCode = normalized;
+    capturingVoiceTriggerKey = false;
+    syncVoiceTriggerUi();
+    formChanged();
+  }, true);
+
   if (voiceAgentAutoPause) voiceAgentAutoPause.addEventListener('change', formChanged);
   if (voiceAgentAutoStart) voiceAgentAutoStart.addEventListener('change', formChanged);
   if (localAiMode) localAiMode.addEventListener('change', formChanged);
@@ -529,6 +624,8 @@ document.addEventListener('DOMContentLoaded', () => {
         linguaplay_auto_start_server: autoStartServer.checked,
         linguaplay_voice_agent_url: voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787',
         linguaplay_voice_agent_autopause: voiceAgentAutoPause ? voiceAgentAutoPause.checked : true,
+        linguaplay_voice_agent_trigger_mode: voiceAgentTriggerMode ? normalizeTriggerMode(voiceAgentTriggerMode.value) : 'always',
+        linguaplay_voice_agent_trigger_key: normalizeTriggerKey(voiceAgentTriggerKeyCode),
         linguaplay_voice_agent_autostart: voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
         linguaplay_local_ai_mode: localAiMode && localAiModes.includes(localAiMode.value) ? localAiMode.value : 'voice_only',
         linguaplay_anki_deck: ankiDeck.value.trim() || 'LinguaPlay',

@@ -184,6 +184,24 @@
               <input type="checkbox" id="voice-agent-autopause" checked>
               <span>Pause video automatically when you speak<small>Keeps playback audio out of your question while Live is active.</small></span>
             </label>
+            <div class="field">
+              <label for="voice-agent-trigger-mode">Voice trigger mode</label>
+              <select id="voice-agent-trigger-mode" aria-describedby="voice-agent-trigger-help">
+                <option value="always">Always listening (hands-free)</option>
+                <option value="push_to_talk">Hold key to talk (push-to-talk)</option>
+                <option value="toggle_key">Press key to start / stop listening</option>
+              </select>
+              <p class="help-text" id="voice-agent-trigger-help">Choose whether Live listens continuously or only when you trigger it with a key while watching.</p>
+            </div>
+            <div class="field" id="voice-agent-trigger-key-field">
+              <label for="voice-agent-trigger-key">Voice trigger key</label>
+              <div class="field-row">
+                <input class="technical" type="text" id="voice-agent-trigger-key" value="V" readonly aria-describedby="voice-agent-trigger-key-help">
+                <button id="voice-agent-trigger-key-btn" class="btn-secondary" type="button">Change key</button>
+                <button id="voice-agent-trigger-key-reset" class="btn-text" type="button">Reset</button>
+              </div>
+              <p class="help-text" id="voice-agent-trigger-key-help">Click Change key, then press any key (Esc cancels). Ignored while typing in inputs.</p>
+            </div>
             <label class="check-row" for="voice-agent-autostart">
               <input type="checkbox" id="voice-agent-autostart">
               <span>Start local voice agent on demand<small>Requires installing the Linux launcher with <code>--voice-agent</code>.</small></span>
@@ -628,6 +646,7 @@
   <script src="js/card-export.js"></script>
   <script src="js/anki-card.js"></script>
   <script src="js/grammar-patterns.js"></script>
+  <script src="js/voice-agent.js"></script>
   <script src="options.js"></script>
   <script src="js/anki-card-settings.js"></script>
   <script src="js/progress-dashboard.js"></script>

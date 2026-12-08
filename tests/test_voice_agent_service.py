@@ -894,6 +894,259 @@ http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_for
 
         asyncio.run(scenario())
 
+    def test_standby_and_commit_and_pause_ws_commands(self):
+        async def scenario():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1', port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model='test-model', enable_audio=False,
+            )
+            port = await server.start_async()
+            try:
+                _, r1, w1 = await _client_ws_connect('127.0.0.1', port, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop')
+                try:
+                    await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)  # hello
+                    w1.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'standby'})))
+                    await w1.drain()
+                    _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)
+                    msg = json.loads(raw.decode('utf-8'))
+                    self.assertEqual(msg['state'], 'paused')
+                    self.assertEqual(msg['detail'], 'Standby')
+
+                    w1.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'start'})))
+                    await w1.drain()
+                    _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)
+                    msg = json.loads(raw.decode('utf-8'))
+                    self.assertEqual(msg['state'], 'listening')
+
+                    w1.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'commit_and_pause'})))
+                    await w1.drain()
+                    _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)
+                    msg = json.loads(raw.decode('utf-8'))
+                    self.assertEqual(msg['state'], 'paused')
+                    self.assertEqual(msg['detail'], 'Standby')
+                finally:
+                    w1.close()
+            finally:
+                await server.stop_async()
+
+        asyncio.run(scenario())
+
+    def test_commit_and_pause_transcribes_and_runs_turn_while_mic_stays_paused(self):
+        class _FakeArray:
+            def __init__(self, values):
+                self.values = list(values)
+            def copy(self):
+                return _FakeArray(self.values)
+            def astype(self, _dtype):
+                return _FakeArray([float(v) for v in self.values])
+            def __truediv__(self, denom):
+                return _FakeArray([v / denom for v in self.values])
+            def __mul__(self, other):
+                return _FakeArray([a * b for a, b in zip(self.values, other.values)])
+            def __len__(self):
+                return len(self.values)
+
+        class _FakeNP:
+            int16 = int
+            float32 = float
+            @staticmethod
+            def frombuffer(raw, dtype=int):
+                return _FakeArray(struct.unpack(f'<{len(raw) // 2}h', raw))
+            @staticmethod
+            def concatenate(arrays):
+                merged = []
+                for a in arrays:
+                    merged.extend(a.values)
+                return _FakeArray(merged)
+            @staticmethod
+            def mean(arr):
+                return sum(arr.values) / max(1, len(arr.values))
+            @staticmethod
+            def sqrt(val):
+                return val ** 0.5
+            @staticmethod
+            def log10(val):
+                import math
+                return math.log10(val)
+
+        class _FakeSeg:
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeSTT:
+            def __init__(self):
+                self.calls = 0
+            def transcribe(self, arr, **_kwargs):
+                self.calls += 1
+                return [_FakeSeg('What does 食べる mean?')], None
+
+        class _FakeVAD:
+            def step(self, _f32):
+                return 0.95
+            def reset(self):
+                pass
+
+        async def scenario():
+            server = svc.VoiceAgentServer(
+                host='127.0.0.1', port=0,
+                llm_url=f'http://127.0.0.1:{self.mock_llm.port}/v1',
+                llm_model='test-model', enable_audio=False,
+            )
+            fake_stt = _FakeSTT()
+            audio = svc.LeanAudioEngine(
+                models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=1,
+                vad_threshold=0.5, noise_gate_db=-60.0, end_pause_ms=1100,
+                barge_in_boost=2.0, allow_barge_in=True,
+                on_event=server._emit_owner_threadsafe,
+                on_utterance=server._handle_utterance_async,
+                on_barge_in=lambda: server._interrupt_turn(invalidate_session=False),
+                get_stt_prompt=lambda: '',
+                get_epoch=server._get_epoch,
+            )
+            audio._np = _FakeNP
+            audio._stt = fake_stt
+            audio._vad = _FakeVAD()
+            audio.speak_clause = lambda *_a, **_kw: None
+            audio.finish_speaking = lambda *_a, **_kw: None
+            audio.stop_speaking = lambda: None
+            audio._capture_ready.set()
+            audio.running.set()
+
+            # Feed 10 loud frames (triggers in_speech at frame 6) then trigger commit_and_pause on frame 10, then stay open like a real mic stream
+            loud_frame = struct.pack('<512h', *([12000] * 512))
+            read_count = 0
+            stop_capture = threading.Event()
+            class _FakeStdout:
+                def read(self, n):
+                    nonlocal read_count
+                    read_count += 1
+                    if read_count == 10:
+                        audio.commit_and_pause()
+                    if read_count <= 11:
+                        return loud_frame
+                    stop_capture.wait(timeout=5.0)
+                    return b''
+            class _FakeProc:
+                stdout = _FakeStdout()
+
+            port = await server.start_async()
+            server._audio = audio
+            try:
+                _, r1, w1 = await _client_ws_connect('127.0.0.1', port, 'chrome-extension://abcdefghijklmnopabcdefghijklmnop')
+                try:
+                    await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)  # hello
+                    w1.write(_client_ws_frame(json.dumps({'type': 'cmd', 'cmd': 'start'})))
+                    await w1.drain()
+                    # Wait for server to claim ownership and enter listening before feeding audio
+                    _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=2.0)
+                    self.assertEqual(json.loads(raw.decode('utf-8'))['state'], 'listening')
+
+                    with unittest.mock.patch.object(svc.subprocess, 'Popen', return_value=_FakeProc()):
+                        stt_t = threading.Thread(target=audio._stt_loop, daemon=True)
+                        cap_t = threading.Thread(target=audio._capture_loop, daemon=True)
+                        stt_t.start()
+                        cap_t.start()
+
+                        # Read messages until turn completes and returns to paused/Standby while capture stays paused
+                        seen_turn = None
+                        seen_standby_after_turn = False
+                        deadline = time.monotonic() + 4.0
+                        while time.monotonic() < deadline:
+                            try:
+                                _, raw = await asyncio.wait_for(svc._ws_read_frame(r1), timeout=0.5)
+                            except asyncio.TimeoutError:
+                                break
+                            msg = json.loads(raw.decode('utf-8'))
+                            if msg.get('type') == 'turn':
+                                seen_turn = msg
+                            elif seen_turn and msg.get('type') == 'state' and msg.get('state') == 'paused' and msg.get('detail') == 'Standby':
+                                seen_standby_after_turn = True
+                                break
+
+                        audio.running.clear()
+                        stop_capture.set()
+                        audio._utterance_q.put(None)
+                        cap_t.join(timeout=3.0)
+                        stt_t.join(timeout=3.0)
+
+                    self.assertTrue(audio.paused.is_set(), 'Mic capture must remain paused after PTT release')
+                    self.assertEqual(fake_stt.calls, 1, 'Committed PTT speech must be transcribed once while paused')
+                    self.assertIsNotNone(seen_turn, 'Committed PTT speech must produce an assistant turn while paused')
+                    self.assertEqual(seen_turn['user'], 'What does 食べる mean?')
+                    self.assertTrue(seen_standby_after_turn, 'Agent must return to paused/Standby after answering')
+
+                    # Hard pause must still block uncommitted/cancelled audio
+                    audio.set_listening(False)
+                    self.assertFalse(audio.is_commit_active(1))
+                finally:
+                    stop_capture.set()
+                    w1.close()
+            finally:
+                audio.running.clear()
+                server._audio = None
+                await server.stop_async()
+
+        asyncio.run(scenario())
+
+    def test_resume_during_committed_transcription_drops_stale_commit(self):
+        class _FakeArray:
+            def __init__(self, values):
+                self.values = list(values)
+            def astype(self, _dtype):
+                return self
+            def __truediv__(self, _denom):
+                return self
+
+        class _FakeNP:
+            float32 = float
+
+        class _FakeSeg:
+            def __init__(self, text):
+                self.text = text
+
+        events = []
+        utterances = []
+
+        class _ResumeMidTranscribeSTT:
+            def __init__(self, audio_ref, result_text):
+                self.audio_ref = audio_ref
+                self.result_text = result_text
+            def transcribe(self, _arr, **_kwargs):
+                # User presses trigger key again while previous committed PTT audio is transcribing
+                self.audio_ref.set_listening(True)
+                return ([_FakeSeg(self.result_text)] if self.result_text else []), None
+
+        for transcript in ('', 'What does 食べる mean?'):
+            events.clear()
+            utterances.clear()
+            audio = svc.LeanAudioEngine(
+                models_dir=None, piper_model=None, stt_model='tiny.en', cpu_threads=1,
+                vad_threshold=0.5, noise_gate_db=-60.0, end_pause_ms=1100,
+                barge_in_boost=2.0, allow_barge_in=True,
+                on_event=lambda ev, **_kw: events.append(ev),
+                on_utterance=lambda text, epoch, cid=0: utterances.append((text, epoch, cid)),
+                on_barge_in=lambda: None,
+                get_stt_prompt=lambda: '',
+                get_epoch=lambda: 1,
+            )
+            audio._np = _FakeNP
+            audio._capture_ready.set()
+            audio.running.set()
+            audio._stt = _ResumeMidTranscribeSTT(audio, transcript)
+            audio.commit_and_pause()
+            commit_id = audio._active_commit
+            audio._utterance_q.put((1, _FakeArray([1000.0] * 16), commit_id))
+            audio._utterance_q.put(None)
+            audio._stt_loop()
+
+            self.assertFalse(audio.paused.is_set(), 'Mic must remain actively listening after resume')
+            self.assertEqual(utterances, [], 'Invalidated commit_id must not dispatch a stale utterance')
+            self.assertFalse(
+                any(ev.get('state') == 'paused' for ev in events),
+                f'Invalidated commit_id must not emit paused/Standby after resume: {events}',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -374,3 +374,24 @@ test('local AI mode routes hybrid and all-local tasks through the local voice ag
   assert.ok(lastLocalReq.body.messages.length < longHistory.length, 'Oldest history turns must be trimmed');
   assert.ok(!lastLocalReq.body.messages.some(m => m.content.startsWith('Turn 1 ')), 'Oldest turn must be dropped');
 });
+
+test('voice trigger helpers normalize modes/keys, format labels, and match events', () => {
+  assert.equal(voiceAgent.normalizeVoiceTriggerMode('push_to_talk'), 'push_to_talk');
+  assert.equal(voiceAgent.normalizeVoiceTriggerMode('toggle_key'), 'toggle_key');
+  assert.equal(voiceAgent.normalizeVoiceTriggerMode('invalid'), 'always');
+
+  assert.equal(voiceAgent.normalizeVoiceTriggerKey('Space'), 'Space');
+  assert.equal(voiceAgent.normalizeVoiceTriggerKey('AltRight'), 'AltRight');
+  assert.equal(voiceAgent.normalizeVoiceTriggerKey('Escape'), 'KeyV');
+  assert.equal(voiceAgent.formatVoiceTriggerKey('KeyV'), 'V');
+  assert.equal(voiceAgent.formatVoiceTriggerKey('Backquote'), '`');
+  assert.equal(voiceAgent.formatVoiceTriggerKey('AltRight'), 'Right Alt');
+
+  assert.equal(voiceAgent.matchesVoiceTriggerEvent({ code: 'KeyV', ctrlKey: false, metaKey: false, altKey: false }, 'KeyV'), true);
+  assert.equal(voiceAgent.matchesVoiceTriggerEvent({ code: 'KeyV', ctrlKey: true, metaKey: false, altKey: false }, 'KeyV'), false);
+  assert.equal(voiceAgent.matchesVoiceTriggerEvent({ code: 'AltRight', ctrlKey: false, metaKey: false, altKey: true }, 'AltRight'), true);
+
+  assert.equal(voiceAgent.formatVoiceStateLabel('paused', { triggerMode: 'push_to_talk', triggerKey: 'KeyV' }), 'Hold V');
+  assert.equal(voiceAgent.formatVoiceStateLabel('paused', { triggerMode: 'toggle_key', triggerKey: 'Space' }), 'Press Space');
+  assert.equal(voiceAgent.formatVoiceStateLabel('paused', { triggerMode: 'always', triggerKey: 'KeyV' }), 'Muted');
+});
