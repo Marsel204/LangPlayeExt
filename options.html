@@ -190,7 +190,7 @@
             </label>
             <div class="field">
               <h3>Fine-tuned local model</h3>
-              <p class="help-text">Qwen3 4B for Japanese tutoring and vocabulary commands. Linux · 2.50 GB download.</p>
+              <p class="help-text">LinguaPlay Qwen3 4B (v6) for Live Voice, translations, glosses, song metadata, and offline study. Linux · 2.50 GB.</p>
               <div class="router-startup-actions">
                 <button id="voice-model-install" class="btn-secondary" type="button" hidden>Download model</button>
                 <button id="voice-model-select" class="btn-secondary" type="button" hidden>Use local model</button>
@@ -198,6 +198,15 @@
                 <a href="https://github.com/Marsel204/LangPlayeExt/blob/main/docs/live-voice-agent.md#use-linguaplays-fine-tuned-voice-model-on-linux" target="_blank" rel="noopener noreferrer">Linux setup</a>
               </div>
               <p id="voice-model-status" class="help-text" role="status" aria-live="polite">Checking the Linux helper…</p>
+            </div>
+            <div class="field">
+              <label for="local-ai-mode">Use local model for</label>
+              <select id="local-ai-mode" aria-describedby="local-ai-mode-help">
+                <option value="voice_only">Live Voice only (keep 9Router for Study &amp; tools)</option>
+                <option value="hybrid">Hybrid — Live Voice, Translation, Gloss &amp; Song ID (Recommended)</option>
+                <option value="all">All AI features locally (no 9Router required)</option>
+              </select>
+              <p class="help-text" id="local-ai-mode-help">Hybrid keeps deep Study Chat and Sentence Breakdown on 9Router when configured (falling back to local v6 if no 9Router model is set). All-local runs every AI feature offline through the local model service.</p>
             </div>
           </fieldset>
         </div>

@@ -2478,15 +2478,21 @@
   }
 
   // ── Sensei AI LLM Call Engine (Shared Across LinguaPlay) ──
-  async function callSenseiLlmApi({ messages, isJson, sentenceExplanation = false }) {
+  async function callSenseiLlmApi({ messages, isJson, sentenceExplanation = false, task = '', returnMeta = false }) {
     return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ action: 'CALL_9ROUTER_AI', messages, isJson, ...(sentenceExplanation ? { sentenceExplanation } : {}) }, response => {
+      chrome.runtime.sendMessage({
+        action: 'CALL_9ROUTER_AI',
+        messages,
+        isJson,
+        ...(sentenceExplanation ? { sentenceExplanation } : {}),
+        ...(task ? { task } : {})
+      }, response => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
         } else if (!response || !response.success) {
-          reject(new Error(response?.error || '9Router request failed'));
+          reject(new Error(response?.error || 'AI request failed'));
         } else {
-          resolve(response.content);
+          resolve(returnMeta ? { content: response.content, backend: response.backend || '9router', model: response.model || '' } : response.content);
         }
       });
     });
@@ -2548,7 +2554,7 @@ Otherwise extract the song metadata:
 Respond in JSON only:
 {"isJapaneseSong": true, "trackName": "...", "artistName": "...", "animeName": "..."}`;
 
-      const raw = await callSenseiLlmApi({ messages: [{ role: 'user', content: prompt }], isJson: true });
+      const raw = await callSenseiLlmApi({ messages: [{ role: 'user', content: prompt }], isJson: true, task: 'music' });
       const parsed = parseSongMetadataJson(raw);
       return parsed || { error: '9Router did not return valid song metadata. Try another model or combo.' };
     } catch (error) {
@@ -6362,7 +6368,8 @@ Respond with ONLY valid JSON:
 
           const reply = await callSenseiLlmApi({
             messages,
-            isJson: false
+            isJson: false,
+            task: 'study_chat'
           });
 
           if (contextVersion !== drawerContextVersion) return;
@@ -6452,11 +6459,14 @@ Respond with ONLY valid JSON:
         const messages = [{ role: 'user', content: prompt }];
 
         try {
-          const rawText = await callSenseiLlmApi({
+          const aiReply = await callSenseiLlmApi({
             messages,
             isJson: true,
-            sentenceExplanation: true
+            sentenceExplanation: true,
+            task: 'breakdown',
+            returnMeta: true
           });
+          const rawText = aiReply.content;
 
           if (!isCurrent()) return;
           const json = JSON.parse(rawText.replace(/```json|```/g, '').trim());
@@ -6469,9 +6479,15 @@ Respond with ONLY valid JSON:
           results.style.display = 'block';
           ankiBtn.style.display = 'block';
           if (chatBox) chatBox.style.display = 'block';
-          if (badgeEl) badgeEl.textContent = '9ROUTER';
+          const isLocal = aiReply.backend === 'local';
+          if (badgeEl) badgeEl.textContent = isLocal ? 'LOCAL' : '9ROUTER';
 
-          results.innerHTML = renderPedagogicalBreakdown(json, `9ROUTER (${cfg.linguaplay_9router_model || 'router'}) BREAKDOWN`);
+          results.innerHTML = renderPedagogicalBreakdown(
+            json,
+            isLocal
+              ? `LOCAL (${aiReply.model || 'linguaplay-v6'}) BREAKDOWN`
+              : `9ROUTER (${cfg.linguaplay_9router_model || 'router'}) BREAKDOWN`
+          );
           if (shouldReveal) {
             results.focus({preventScroll: true});
             drawer.scrollTop = Math.max(0, results.offsetTop - 56);

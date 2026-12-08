@@ -168,6 +168,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const voiceAgentUrl = document.getElementById('voice-agent-url');
   const voiceAgentAutoPause = document.getElementById('voice-agent-autopause');
   const voiceAgentAutoStart = document.getElementById('voice-agent-autostart');
+  const localAiMode = document.getElementById('local-ai-mode');
+  const localAiModes = ['voice_only', 'hybrid', 'all'];
   const testVoiceAgentBtn = document.getElementById('test-voice-agent-btn');
   const voiceAgentStatusText = document.getElementById('voice-agent-status-text');
   const ankiDeck = document.getElementById('anki-deck');
@@ -302,6 +304,7 @@ document.addEventListener('DOMContentLoaded', () => {
     'linguaplay_voice_agent_url',
     'linguaplay_voice_agent_autopause',
     'linguaplay_voice_agent_autostart',
+    'linguaplay_local_ai_mode',
     'linguaplay_anki_deck',
     'linguaplay_ankiconnect_url',
     'linguaplay_reading_mode',
@@ -324,6 +327,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (voiceAgentUrl && res.linguaplay_voice_agent_url) voiceAgentUrl.value = res.linguaplay_voice_agent_url;
     if (voiceAgentAutoPause) voiceAgentAutoPause.checked = res.linguaplay_voice_agent_autopause !== false;
     if (voiceAgentAutoStart) voiceAgentAutoStart.checked = res.linguaplay_voice_agent_autostart === true;
+    if (localAiMode) localAiMode.value = localAiModes.includes(res.linguaplay_local_ai_mode) ? res.linguaplay_local_ai_mode : 'voice_only';
     if (res.linguaplay_anki_deck) ankiDeck.value = res.linguaplay_anki_deck;
     if (res.linguaplay_ankiconnect_url) ankiConnectUrl.value = res.linguaplay_ankiconnect_url;
     if (res.linguaplay_reading_mode) readingMode.value = res.linguaplay_reading_mode;
@@ -391,6 +395,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return JSON.stringify([routerUrl.value.trim(), routerKey.value.trim(), routerModel.value.trim(), routerEffort.value, routerTokenBudget.value.trim(),
       serverUrl.value.trim(), autoStartServer.checked,
       voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787', voiceAgentAutoPause ? voiceAgentAutoPause.checked : true, voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
+      localAiMode ? localAiMode.value : 'voice_only',
       ankiDeck.value.trim(), ankiConnectUrl.value.trim(), readingMode.value,
       jimakuKey.value.trim(), sentenceMeaning.checked, cardScreenshot.checked, cardAudio.checked, readCardSettingsFromForm()]);
   }
@@ -451,6 +456,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   if (voiceAgentAutoPause) voiceAgentAutoPause.addEventListener('change', formChanged);
   if (voiceAgentAutoStart) voiceAgentAutoStart.addEventListener('change', formChanged);
+  if (localAiMode) localAiMode.addEventListener('change', formChanged);
   for (const [key, field] of Object.entries(ankiCardFields)) {
     if (!field) continue;
     const evt = ['jpSize', 'furiganaScale', 'romajiSize', 'enSize', 'customTags'].includes(key) ? 'input' : 'change';
@@ -524,6 +530,7 @@ document.addEventListener('DOMContentLoaded', () => {
         linguaplay_voice_agent_url: voiceAgentUrl?.value.trim() || 'http://127.0.0.1:8787',
         linguaplay_voice_agent_autopause: voiceAgentAutoPause ? voiceAgentAutoPause.checked : true,
         linguaplay_voice_agent_autostart: voiceAgentAutoStart ? voiceAgentAutoStart.checked : false,
+        linguaplay_local_ai_mode: localAiMode && localAiModes.includes(localAiMode.value) ? localAiMode.value : 'voice_only',
         linguaplay_anki_deck: ankiDeck.value.trim() || 'LinguaPlay',
         linguaplay_ankiconnect_url: ankiConnectUrl.value.trim() || 'http://127.0.0.1:8765',
         linguaplay_reading_mode: readingMode.value,

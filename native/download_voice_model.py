@@ -9,18 +9,29 @@ import shutil
 import sys
 import urllib.request
 
-RELEASE = "https://github.com/Marsel204/LangPlayeExt/releases/download/voice-model-qwen3-4b-v1"
+RELEASE = "https://github.com/Marsel204/LangPlayeExt/releases/download/voice-model-qwen3-4b-v6"
 MODEL_NAME = "linguaplay-q4_k_m.gguf"
-MODEL_SHA256 = "6d2e4a1f30b5790ffcbdc65b28232528fd779d288777f8d9e9f257690c14a181"
+MODEL_SHA256 = "537776802da9d1a01325aa6d25eb174744a0c90953b7721822c892d30b3e2c5f"
 PARTS = (
-    ("part1", 1_250_000_000, "5f2426543121d9f4198dd487aaaebcf4833ce81ada9292a4db09d500a696f57a"),
-    ("part2", 1_247_278_912, "cb6e9f848db4c0c88019a13101da268beda9ce64c28f388d337ab91caf456b04"),
+    ("part1", 1_250_000_000, "9f5e64f2b1bacceb31300726b6a40445a0fee64a4f0ad929cc00c8aab64df950"),
+    ("part2", 1_247_278_912, "9423c1dc19cc8a57556b810e3c1edcb67e9f15e9ed47301abe8ba54e92df3121"),
 )
 CHUNK_SIZE = 1024 * 1024
 
 
 def file_identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verify_existing(destination: Path) -> tuple[int, ...] | None:
+    if not destination.is_file():
+        return None
+    with destination.open("rb") as existing:
+        before = file_identity(os.fstat(existing.fileno()))
+        if hashlib.file_digest(existing, "sha256").hexdigest() == MODEL_SHA256:
+            if before == file_identity(os.fstat(existing.fileno())):
+                return before
+    return None
 
 
 def download_model(destination: Path, *, replace_invalid: bool = False) -> tuple[int, ...]:
@@ -35,11 +46,9 @@ def download_model(destination: Path, *, replace_invalid: bool = False) -> tuple
 
 def verify_or_download(destination: Path, partial: Path, *, replace_invalid: bool) -> tuple[int, ...]:
     if destination.exists():
-        with destination.open("rb") as existing:
-            before = file_identity(os.fstat(existing.fileno()))
-            if hashlib.file_digest(existing, "sha256").hexdigest() == MODEL_SHA256:
-                if before == file_identity(os.fstat(existing.fileno())):
-                    return before
+        verified = verify_existing(destination)
+        if verified is not None:
+            return verified
         if not replace_invalid:
             raise ValueError(f"Existing file failed SHA-256 verification: {destination}")
 
