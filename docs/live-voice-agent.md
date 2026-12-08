@@ -18,7 +18,15 @@ LinguaPlay includes an optional lean local Live Voice Agent (`native/voice_agent
 
 The optional [LinguaPlay Qwen3 4B v6 local model](https://github.com/Marsel204/LangPlayeExt/releases/tag/voice-model-qwen3-4b-v6) serves Japanese tutoring, vocabulary commands, translations, glosses, song metadata, and offline study locally. It is a Q4_K_M GGUF based on [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507). The download is 2.50 GB. Use a Linux host with at least 8 GB RAM or a supported GPU. CPU latency depends on available memory and compute.
 
-Install a `llama-server` build with Jinja tool calling and make it available on your terminal's PATH. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Install or update the [Linux on-demand launcher](#4-optional-linux-on-demand-launcher) once, then reload the extension.
+**1-click Linux setup (recommended on a fresh laptop):** open **Settings → AI tutor → Live voice agent → Fine-tuned local model**, click **Download 1-click setup**, and run the downloaded script once in a terminal (no administrator access needed):
+
+```bash
+bash ~/Downloads/langplay-local-ai-setup.sh
+```
+
+The script automatically installs prebuilt `llama-server`, the isolated voice Python runtime (`numpy`, `onnxruntime`, `faster-whisper`, `piper-tts[ja]`), Silero VAD + Piper EN/JA voices, and the SHA-256 verified LinguaPlay v6 GGUF under `~/.local/share/linguaplay`, and registers your exact Chrome/Chromium extension ID. Add `--no-audio` if you only want local text AI (translations, glosses, song ID, breakdowns, and Study Chat) without mic/TTS packages. Then click **Refresh status**, pick **Hybrid** or **All AI features locally**, click **Save Settings**, and click **Test Agent**.
+
+For manual installation, install a `llama-server` build with Jinja tool calling and make it available on your terminal's PATH. The export was tested with [llama.cpp b12966](https://github.com/ggml-org/llama.cpp/releases/tag/b12966). Install or update the [Linux on-demand launcher](#4-optional-linux-on-demand-launcher) once, then reload the extension.
 
 Open **Settings → AI tutor → Live voice agent → Fine-tuned local model** and click **Download model**. The launcher verifies both release parts and the assembled GGUF with SHA-256. Once it finishes, click **Use local model**, choose **Use local model for** (`Live Voice only`, `Hybrid — Live Voice, Translation, Gloss & Song ID`, or `All AI features locally`), and **Save Settings**, then click **Test Agent** to start it and confirm the model name. Toggle **Live** in the video player to use it. **Restore launcher backend** brings back the previous native backend and keeps the downloaded model available.
 
