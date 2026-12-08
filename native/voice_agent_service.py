@@ -802,6 +802,25 @@ def build_stt_prompt(ctx: dict[str, Any]) -> str:
     return ", ".join(hints)[:220]
 
 
+def asks_for_japanese_breakdown(text: str) -> bool:
+    if re.search(r"\bexplain\s+(?:(?:the|this|that|selected|highlighted|Japanese)\s+)*word\b", text, re.IGNORECASE):
+        return False
+    if not re.search(
+        r"\b(?:explain|explanation|breakdown|break\s+(?:(?:it|this|that)\s+)?down|walk\s+me\s+through|teach\s+me)\b",
+        text, re.IGNORECASE,
+    ):
+        return False
+    subject = re.search(
+        r"\b(?:Japanese|grammar|sentence|line|subtitle|phrase|particle|ending|conjugation|construction)\b|\bword\s+by\s+word\b",
+        text, re.IGNORECASE,
+    )
+    shorthand = re.search(
+        r"\b(?:explain(?:\s+(?:it|this|that))?|break\s+(?:(?:it|this|that)\s+)?down)"
+        r"(?:\s+(?:to|for)\s+me)?\s*[.!?]*$", text, re.IGNORECASE,
+    )
+    return bool(subject or shorthand)
+
+
 def _parse_seconds(token: str) -> int | None:
     token = token.strip().lower()
     if token.isdigit():
@@ -1228,6 +1247,13 @@ class TutorSession:
         wants_romaji = bool(re.search(r"\b(?:romaji|rōmaji|romaniz\w*)\b", user_text, re.IGNORECASE))
         grounded = build_grounded_context(ctx, include_romaji=wants_romaji)
         user_content = f"[{grounded}]\n{user_text}" if grounded else user_text
+        explain_japanese = not requested_tool and asks_for_japanese_breakdown(user_text)
+        if explain_japanese:
+            # Make general explanation requests explicit for the local tutor.
+            user_content += (
+                "\nBreak down the Japanese words and grammar requested above. "
+                "Quote each relevant Japanese part and explain how it contributes to the meaning."
+            )
         system_prompt = SYSTEM_PROMPT
         if wants_romaji:
             system_prompt += (
@@ -1269,7 +1295,10 @@ class TutorSession:
         parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
 
-        for chunk in self.llm.stream_chat(messages, tools=tools, max_tokens=220, cancel_event=cancel_event):
+        for chunk in self.llm.stream_chat(
+            messages, tools=tools, max_tokens=220, temperature=0.0 if explain_japanese else 0.3,
+            cancel_event=cancel_event,
+        ):
             if cancel_event and cancel_event.is_set():
                 break
             choices = chunk.get("choices") or []

@@ -4,6 +4,8 @@
 
 LinguaPlay includes an optional lean local Live Voice Agent (`native/voice_agent_service.py`) so you can talk hands-free with Sensei while watching Japanese video.
 
+Requests such as “Explain this sentence,” “Explain the Japanese,” and “Break it down” ask the local tutor to quote Japanese parts and explain how they contribute to the meaning. Explanation requests use deterministic generation. You can also ask for a word definition or an English translation. The model can still make grammatical and reading errors.
+
 ## Architecture
 
 - **Zero heavy server dependencies**: runs on Python 3.12 stdlib `asyncio` (`GET /health` and WebSocket `GET /ws` on `127.0.0.1:8787`) and stdlib OpenAI-compatible SSE streaming.
