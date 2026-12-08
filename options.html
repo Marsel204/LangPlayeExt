@@ -210,12 +210,22 @@
               <h3>Fine-tuned local model</h3>
               <p class="help-text">LinguaPlay Qwen3 4B (v6) for Live Voice, translations, glosses, song metadata, and offline study. Linux · 2.50 GB.</p>
               <div class="router-startup-actions">
+                <button id="voice-model-setup-download" class="btn-secondary" type="button" hidden>Download 1-click setup</button>
                 <button id="voice-model-install" class="btn-secondary" type="button" hidden>Download model</button>
                 <button id="voice-model-select" class="btn-secondary" type="button" hidden>Use local model</button>
+                <button id="voice-model-refresh" class="btn-secondary" type="button" hidden>Refresh status</button>
                 <button id="voice-model-restore" class="btn-text" type="button" hidden>Restore launcher backend</button>
                 <a href="https://github.com/Marsel204/LangPlayeExt/blob/main/docs/live-voice-agent.md#use-linguaplays-fine-tuned-voice-model-on-linux" target="_blank" rel="noopener noreferrer">Linux setup</a>
               </div>
               <p id="voice-model-status" class="help-text" role="status" aria-live="polite">Checking the Linux helper…</p>
+              <div id="voice-model-setup-instruction" class="help-text" hidden>
+                <p>Run the downloaded script once in a terminal (no administrator access needed):</p>
+                <pre><code>bash ~/Downloads/langplay-local-ai-setup.sh</code></pre>
+                <div class="router-startup-actions">
+                  <button id="voice-model-copy-cmd" class="btn-secondary" type="button">Copy command</button>
+                </div>
+                <p>It installs prebuilt <code>llama-server</code>, the local voice runtime, and LinguaPlay v6 (2.50 GB) in <code>~/.local/share/linguaplay</code>, then registers this extension automatically. Add <code>--no-audio</code> for local text AI only. When finished, click <strong>Refresh status</strong> above.</p>
+              </div>
             </div>
             <div class="field">
               <label for="local-ai-mode">Use local model for</label>
@@ -651,6 +661,7 @@
   <script src="js/anki-card-settings.js"></script>
   <script src="js/progress-dashboard.js"></script>
   <script src="js/router-startup.js"></script>
+  <script src="js/local-ai-setup.js"></script>
   <script src="js/account-settings.js"></script>
 </body>
 </html>

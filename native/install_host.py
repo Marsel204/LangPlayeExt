@@ -98,13 +98,13 @@ def main():
         'agent_llm_model': args.agent_llm_model or existing.get('agent_llm_model'),
         'agent_local_llm': local_llm,
         'agent_stt_model': args.agent_stt_model or existing.get('agent_stt_model'),
-        'agent_no_audio': True if args.agent_no_audio else existing.get('agent_no_audio', False),
+        'agent_no_audio': True if args.agent_no_audio else (False if (args.voice_agent and args.agent_models_dir) else existing.get('agent_no_audio', False)),
     }
     config_path.write_text(json.dumps(config, indent=2) + '\n')
     config_path.chmod(0o600)
     shutil.copyfile(Path(__file__).with_name('native_host.py'), install_dir / 'native_host.py')
     shutil.copyfile(Path(__file__).with_name('router_autostart.py'), install_dir / 'router_autostart.py')
-    for filename in ('voice_agent_service.py', 'download_voice_model.py', 'voice_model_setup.py'):
+    for filename in ('voice_agent_service.py', 'download_voice_model.py', 'voice_model_setup.py', 'setup_local_ai.py'):
         source = Path(__file__).with_name(filename)
         if source.is_file():
             shutil.copyfile(source, install_dir / filename)

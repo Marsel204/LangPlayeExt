@@ -999,7 +999,9 @@ document.addEventListener('DOMContentLoaded', () => {
           voiceModelStatus.textContent = 'Model verified. Install llama-server and update the Linux helper to use it.';
         } else {
           voiceModelStatus.textContent = result.selected
-            ? 'Local model selected for the next launcher start.'
+            ? (configured
+                ? 'Local model selected for the next launcher start.'
+                : 'Local model installed. Click Use local model, then Save Settings and Test Agent.')
             : 'Model verified and ready to use.';
         }
         select.disabled = !result.llamaAvailable;
@@ -1015,6 +1017,7 @@ document.addEventListener('DOMContentLoaded', () => {
     install.addEventListener('click', () => updateVoiceModel('INSTALL_VOICE_MODEL'));
     select.addEventListener('click', () => updateVoiceModel('SELECT_VOICE_MODEL'));
     restore.addEventListener('click', () => updateVoiceModel('RESTORE_VOICE_MODEL'));
+    document.addEventListener('linguaplay:refresh-voice-model', () => updateVoiceModel('GET_VOICE_MODEL_STATUS'));
     updateVoiceModel();
   }
 
