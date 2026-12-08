@@ -261,6 +261,63 @@ class NativeHostTests(unittest.TestCase):
         host.write_message(data, {'error': '日本語'})
         self.assertEqual(host.read_message(io.BytesIO(data.getvalue())), {'error': '日本語'})
 
+    def test_windows_msvcrt_file_lock_and_close_before_replace(self):
+        import types
+        spec = importlib.util.spec_from_file_location('download_win', ROOT / 'native/download_voice_model.py')
+        downloader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(downloader)
+
+        calls = []
+        attempts = {'count': 0}
+
+        def fake_locking(fd, mode, nbytes):
+            calls.append((mode, nbytes))
+            if mode == 1:  # LK_NBLCK
+                attempts['count'] += 1
+                if attempts['count'] == 1:
+                    raise OSError('busy')
+
+        fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=fake_locking)
+        lock_file = self.directory / 'win.lock'
+        with patch.object(downloader, 'fcntl', None), patch.object(downloader, 'msvcrt', fake_msvcrt):
+            with lock_file.open('a+b') as fh:
+                with self.assertRaises(BlockingIOError):
+                    downloader.acquire_file_lock(fh, blocking=False)
+                downloader.acquire_file_lock(fh, blocking=True)
+                downloader.release_file_lock(fh)
+        self.assertEqual(calls, [(1, 1), (1, 1), (2, 1)])
+
+        # Verify verify_or_download closes partial file before calling replace (required on Windows)
+        payload = b'win-gguf-payload'
+        digest = hashlib.sha256(payload).hexdigest()
+        (self.directory / 'linguaplay-q4_k_m.gguf.part1').write_bytes(payload)
+        dest = self.directory / 'final.gguf'
+        partial = self.directory / '.final.gguf.partial'
+        open_handles = []
+        real_fdopen = os.fdopen
+
+        def tracking_fdopen(*args, **kwargs):
+            fh = real_fdopen(*args, **kwargs)
+            open_handles.append(fh)
+            return fh
+
+        replace_closed_state = []
+        real_replace = Path.replace
+
+        def checked_replace(path_self, target):
+            replace_closed_state.append(all(h.closed for h in open_handles))
+            return real_replace(path_self, target)
+
+        with patch.object(downloader, 'RELEASE', self.directory.as_uri()), \
+             patch.object(downloader, 'PARTS', (('part1', len(payload), digest),)), \
+             patch.object(downloader, 'MODEL_SHA256', digest), \
+             patch.object(os, 'fdopen', tracking_fdopen), \
+             patch.object(Path, 'replace', checked_replace):
+            identity = downloader.verify_or_download(dest, partial, replace_invalid=True)
+        self.assertEqual(replace_closed_state, [True], 'Partial file must be closed before replace() for Windows')
+        self.assertEqual(dest.read_bytes(), payload)
+        self.assertEqual(identity, downloader.file_identity(dest.stat()))
+
 
 if __name__ == '__main__':
     unittest.main()

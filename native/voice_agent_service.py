@@ -1375,6 +1375,10 @@ def _find_silero_onnx(models_dir: Path | None) -> Path:
 def _piper_model_dirs(models_dir: Path | None) -> Iterator[Path]:
     if models_dir is not None:
         yield models_dir / "piper"
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        yield base / "LinguaPlay" / "agent" / "models" / "piper"
     yield Path.home() / "voice-agent-bench/models/piper"
     yield Path.home() / ".local/share/linguaplay/agent/models/piper"
 
@@ -1495,6 +1499,10 @@ class LeanAudioEngine:
         self._commit_seq = 0
         self._active_commit = 0
         self._speak_lock = threading.Lock()
+        self._audio_backend: str = "pipewire" if sys.platform.startswith("linux") else "sounddevice"
+        self._sd: Any = None
+        self._in_stream: Any = None
+        self._out_stream: Any = None
         self._play_proc: subprocess.Popen[bytes] | None = None
         self._speaking = threading.Event()
         self._last_stop_ts = 0.0
@@ -1529,8 +1537,13 @@ class LeanAudioEngine:
         from piper import PiperConfig, PiperVoice
 
         self._np = np
-        self.on_event({"type": "state", "state": "starting", "detail": "Starting PipeWire AEC & models..."})
-        self._start_aec()
+        if self._audio_backend == "sounddevice":
+            import sounddevice as sd
+            self._sd = sd
+            self.on_event({"type": "state", "state": "starting", "detail": "Loading audio device & models..."})
+        else:
+            self.on_event({"type": "state", "state": "starting", "detail": "Starting PipeWire AEC & models..."})
+            self._start_aec()
 
         silero_path = _find_silero_onnx(self.models_dir)
         vad_opts = ort.SessionOptions()
@@ -1594,7 +1607,8 @@ class LeanAudioEngine:
             if self._capture_failed.is_set():
                 break
             time.sleep(0.05)
-        err = self._capture_error or "Audio capture (pw-record) did not produce PCM frames"
+        backend_label = "sounddevice" if self._audio_backend == "sounddevice" else "pw-record"
+        err = self._capture_error or f"Audio capture ({backend_label}) did not produce PCM frames"
         self.shutdown()
         raise RuntimeError(err)
 
@@ -1694,6 +1708,17 @@ class LeanAudioEngine:
         self.paused.set()
 
     def begin_speaking(self) -> None:
+        if self._audio_backend == "sounddevice":
+            if self._sd is None:
+                import sounddevice as sd
+                self._sd = sd
+            with self._speak_lock:
+                self._kill_play_locked()
+                stream = self._sd.RawOutputStream(samplerate=self._tts_sr, channels=1, dtype="int16")
+                stream.start()
+                self._out_stream = stream
+                self._speaking.set()
+            return
         cmd = [
             "pw-play", "--raw", "--rate", str(self._tts_sr),
             "--channels", "1", "--format", "s16", "--latency", "20ms",
@@ -1728,17 +1753,56 @@ class LeanAudioEngine:
                 if not self._speaking.is_set():
                     self.begin_speaking()
                     self.on_event({"type": "state", "state": "speaking", "detail": "Speaking..."})
+                pcm_bytes = self._np.asarray(samples, dtype=self._np.int16).tobytes()
+                if self._audio_backend == "sounddevice":
+                    with self._speak_lock:
+                        out_stream = self._out_stream
+                    if out_stream is None:
+                        return
+                    step = 4096  # ~93 ms at 22.05 kHz mono int16 for responsive barge-in
+                    for offset in range(0, len(pcm_bytes), step):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        with self._speak_lock:
+                            if self._out_stream is not out_stream:
+                                return
+                        try:
+                            out_stream.write(pcm_bytes[offset:offset + step])
+                        except Exception:
+                            return
+                    continue
                 with self._speak_lock:
                     proc = self._play_proc
                 if proc is None or proc.stdin is None or proc.poll() is not None:
                     return
                 try:
-                    proc.stdin.write(self._np.asarray(samples, dtype=self._np.int16).tobytes())
+                    proc.stdin.write(pcm_bytes)
                     proc.stdin.flush()
                 except OSError:
                     return
 
     def finish_speaking(self, cancel_event: threading.Event | None = None) -> None:
+        if self._audio_backend == "sounddevice":
+            with self._speak_lock:
+                out_stream = self._out_stream
+            if out_stream is not None:
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        out_stream.abort()
+                    else:
+                        out_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    out_stream.close()
+                except Exception:
+                    pass
+            with self._speak_lock:
+                if self._out_stream is out_stream:
+                    self._out_stream = None
+                self._speaking.clear()
+                self._last_stop_ts = time.perf_counter()
+            return
         with self._speak_lock:
             proc = self._play_proc
         if proc is not None:
@@ -1762,6 +1826,16 @@ class LeanAudioEngine:
             self._last_stop_ts = time.perf_counter()
 
     def _kill_play_locked(self) -> None:
+        if self._out_stream is not None:
+            try:
+                self._out_stream.abort()
+            except Exception:
+                pass
+            try:
+                self._out_stream.close()
+            except Exception:
+                pass
+            self._out_stream = None
         if self._play_proc is not None:
             try:
                 if self._play_proc.stdin:
@@ -1835,19 +1909,35 @@ class LeanAudioEngine:
         min_rms = 10.0 ** (self.noise_gate_db / 20.0)
         noise_floor = min_rms * 0.5
 
-        cmd = ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
-        if self._aec_ready:
-            cmd += ["--target", "linguaplay_aec_source"]
-        cmd.append("-")
+        use_sd = self._audio_backend == "sounddevice"
+        if use_sd:
+            if self._sd is None:
+                import sounddevice as sd
+                self._sd = sd
+            try:
+                self._in_stream = self._sd.RawInputStream(
+                    samplerate=16000, channels=1, dtype="int16", blocksize=frame_samples,
+                )
+                self._in_stream.start()
+            except Exception as exc:
+                self._capture_error = f"Could not open audio input device: {exc}"
+                self._capture_failed.set()
+                self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
+                return
+        else:
+            cmd = ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
+            if self._aec_ready:
+                cmd += ["--target", "linguaplay_aec_source"]
+            cmd.append("-")
 
-        try:
-            self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError as exc:
-            self._capture_error = f"Could not start pw-record: {exc}"
-            self._capture_failed.set()
-            self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
-            return
-        assert self._rec_proc.stdout is not None
+            try:
+                self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                self._capture_error = f"Could not start pw-record: {exc}"
+                self._capture_failed.set()
+                self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
+                return
+            assert self._rec_proc.stdout is not None
 
         pre_roll: collections.deque[Any] = collections.deque(maxlen=12)
         in_speech = False
@@ -1865,7 +1955,23 @@ class LeanAudioEngine:
 
         while self.running.is_set():
             epoch_before_read = self.get_epoch()
-            raw = self._rec_proc.stdout.read(frame_bytes)
+            if use_sd:
+                stream = self._in_stream
+                if stream is None:
+                    break
+                try:
+                    data, _overflowed = stream.read(frame_samples)
+                    raw = bytes(data)
+                except Exception as exc:
+                    if self.running.is_set():
+                        self._capture_error = f"Audio capture stream ended unexpectedly: {exc}"
+                        self._capture_ready.clear()
+                        self._capture_failed.set()
+                        self.on_event({"type": "state", "state": "error", "detail": self._capture_error})
+                    break
+            else:
+                assert self._rec_proc is not None and self._rec_proc.stdout is not None
+                raw = self._rec_proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
                 if self.running.is_set():
                     self._capture_error = "Audio capture stream ended unexpectedly"
@@ -1991,6 +2097,16 @@ class LeanAudioEngine:
     def shutdown(self) -> None:
         self.running.clear()
         self.stop_speaking()
+        if self._in_stream is not None:
+            try:
+                self._in_stream.abort()
+            except Exception:
+                pass
+            try:
+                self._in_stream.close()
+            except Exception:
+                pass
+            self._in_stream = None
         if self._rec_proc is not None:
             try:
                 self._rec_proc.terminate()
@@ -2720,14 +2836,22 @@ async def managed_llm(args: argparse.Namespace, stop: asyncio.Event):
     args.llm_model = LOCAL_MODEL_ALIAS
     env = {**os.environ, "LLAMA_API_KEY": args.llm_key}
     library_dirs = [str(args.llama_server.parent)]
-    if env.get("LD_LIBRARY_PATH"):
-        library_dirs.append(env["LD_LIBRARY_PATH"])
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(library_dirs)
+    if sys.platform == "win32":
+        if env.get("PATH"):
+            library_dirs.append(env["PATH"])
+        env["PATH"] = os.pathsep.join(library_dirs)
+    else:
+        if env.get("LD_LIBRARY_PATH"):
+            library_dirs.append(env["LD_LIBRARY_PATH"])
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(library_dirs)
+    popen_extra: dict[str, Any] = {}
+    if sys.platform == "win32":
+        popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = await asyncio.create_subprocess_exec(
         str(args.llama_server), "--model", str(args.local_model),
         "--host", "127.0.0.1", "--port", str(args.llama_port), "--alias", LOCAL_MODEL_ALIAS,
         "--ctx-size", "4096", "--parallel", "1", "--jinja", "--no-webui", "--no-warmup",
-        env=env, stdin=subprocess.DEVNULL,
+        env=env, stdin=subprocess.DEVNULL, **popen_extra,
     )
     try:
         deadline = time.monotonic() + LOCAL_MODEL_STARTUP_TIMEOUT

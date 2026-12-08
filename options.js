@@ -968,7 +968,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         if (!result?.success) {
           if (result?.setupRequired) for (const button of buttons) button.hidden = true;
-          throw new Error(result?.error || 'The Linux helper did not respond.');
+          throw new Error(result?.error || 'The local helper did not respond.');
         }
         downloading = result.downloading;
         install.hidden = result.installed || result.downloading;
@@ -996,7 +996,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (!result.installed) {
           voiceModelStatus.textContent = 'Model ready to download.';
         } else if (!result.llamaAvailable) {
-          voiceModelStatus.textContent = 'Model verified. Install llama-server and update the Linux helper to use it.';
+          voiceModelStatus.textContent = 'Model verified. Install llama-server and update the local helper to use it.';
         } else {
           voiceModelStatus.textContent = result.selected
             ? (configured
