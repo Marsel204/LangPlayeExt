@@ -18,10 +18,12 @@ import argparse
 import asyncio
 import base64
 import collections
+import ctypes
 import hashlib
 import http.client
 import json
 import os
+import platform
 import queue
 import re
 import secrets
@@ -45,6 +47,7 @@ from typing import Any, Callable, Iterator
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 LOCAL_MODEL_ALIAS = "linguaplay-voice-q4-k-m"
 LOCAL_MODEL_STARTUP_TIMEOUT = 90
+INFERENCE_PROFILES = ("auto", "cpu-fast", "low-ram", "balanced", "gpu")
 
 SYSTEM_PROMPT = (
     "You are LinguaPlay Sensei, a fast real-time Japanese voice tutor inside a video player. "
@@ -1148,7 +1151,7 @@ class TutorSession:
     def __init__(
         self,
         llm: OpenAICompatClient,
-        max_turns: int = 8,
+        max_turns: int = 4,
     ):
         self.llm = llm
         self.max_turns = max_turns
@@ -2216,6 +2219,8 @@ class VoiceAgentServer:
         barge_in_boost: float = 2.0,
         allow_barge_in: bool = True,
         allowed_origins: set[str] | None = None,
+        inference_profile: str | None = None,
+        ctx_size: int | None = None,
     ):
         self.host = host
         self.port = port
@@ -2223,6 +2228,8 @@ class VoiceAgentServer:
         self.session = TutorSession(self.llm)
         self.enable_audio = enable_audio
         self.allowed_origins = allowed_origins or set()
+        self.inference_profile = inference_profile
+        self.ctx_size = ctx_size
 
         self.loop: asyncio.AbstractEventLoop | None = None
         self.server: asyncio.AbstractServer | None = None
@@ -2508,7 +2515,7 @@ class VoiceAgentServer:
             return
 
         if method == "GET" and path == "/health":
-            payload = json.dumps({
+            health_obj: dict[str, Any] = {
                 "ok": True,
                 "service": "linguaplay-voice-agent",
                 "state": self._state,
@@ -2517,7 +2524,12 @@ class VoiceAgentServer:
                 "llmUrl": self.llm.base_url,
                 "llmModel": self.llm.model,
                 "localChat": True,
-            }).encode("utf-8")
+            }
+            if self.inference_profile:
+                health_obj["inferenceProfile"] = self.inference_profile
+            if self.ctx_size:
+                health_obj["ctxSize"] = self.ctx_size
+            payload = json.dumps(health_obj).encode("utf-8")
             resp = (
                 f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 f"{cors}Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
@@ -2798,6 +2810,212 @@ class VoiceAgentServer:
             self.server = None
 
 
+def _detect_physical_cores(logical_cpus: int) -> int:
+    """Estimate physical CPU cores using pure stdlib without spawning tools."""
+    if sys.platform.startswith("linux"):
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            pairs: set[tuple[str, str]] = set()
+            phys_id = "0"
+            core_id: str | None = None
+            for line in cpuinfo.splitlines():
+                if not line.strip():
+                    if core_id is not None:
+                        pairs.add((phys_id, core_id))
+                    phys_id, core_id = "0", None
+                    continue
+                key, _, val = line.partition(":")
+                key, val = key.strip(), val.strip()
+                if key == "physical id":
+                    phys_id = val
+                elif key == "core id":
+                    core_id = val
+            if core_id is not None:
+                pairs.add((phys_id, core_id))
+            if pairs:
+                return max(1, len(pairs))
+        except OSError:
+            pass
+    return max(1, logical_cpus // 2 if logical_cpus >= 4 else logical_cpus)
+
+
+def _detect_ram_gb() -> tuple[float | None, float | None]:
+    """Return (total_gb, available_gb) on Linux and Windows using stdlib."""
+    if sys.platform.startswith("linux"):
+        try:
+            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+            vals: dict[str, int] = {}
+            for line in meminfo.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    try:
+                        vals[parts[0][:-1]] = int(parts[1])
+                    except ValueError:
+                        pass
+            total_kb = vals.get("MemTotal")
+            avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
+            total_gb = round(total_kb / (1024 * 1024), 2) if total_kb else None
+            avail_gb = round(avail_kb / (1024 * 1024), 2) if avail_kb else None
+            return total_gb, avail_gb
+        except OSError:
+            return None, None
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                gb = 1024 ** 3
+                return round(stat.ullTotalPhys / gb, 2), round(stat.ullAvailPhys / gb, 2)
+        except Exception:
+            pass
+    return None, None
+
+
+def _detect_gpu_backend(llama_server: Path | None) -> str | None:
+    """Detect GPU backend libraries beside llama-server without executing it."""
+    if llama_server is not None:
+        try:
+            names = [p.name.lower() for p in llama_server.parent.iterdir()]
+            for backend in ("vulkan", "cuda", "hip", "sycl", "metal"):
+                if any(f"ggml-{backend}" in name for name in names):
+                    return backend
+        except OSError:
+            pass
+    if sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        return "metal"
+    return None
+
+
+def detect_device_specs(llama_server: Path | None = None) -> dict[str, Any]:
+    """Collect host CPU, RAM, and llama.cpp backend capabilities in <10 ms."""
+    logical = max(1, os.cpu_count() or 4)
+    physical = _detect_physical_cores(logical)
+    ram_total, ram_avail = _detect_ram_gb()
+    return {
+        "os": sys.platform,
+        "arch": platform.machine().lower(),
+        "logicalCpus": logical,
+        "physicalCores": physical,
+        "ramTotalGb": ram_total,
+        "ramAvailableGb": ram_avail,
+        "gpuBackend": _detect_gpu_backend(llama_server),
+    }
+
+
+def resolve_inference_plan(
+    profile: str,
+    specs: dict[str, Any],
+    *,
+    ctx_size: int | None = None,
+    threads: int | None = None,
+    gpu_layers: int | None = None,
+    kv_quant: str | None = None,
+    reasoning: str = "off",
+) -> dict[str, Any]:
+    """Map a named serving profile and device specs to llama-server flags."""
+    if profile not in INFERENCE_PROFILES:
+        raise ValueError(f"Unknown inference profile: {profile}")
+    if kv_quant is not None and kv_quant not in ("f16", "q8_0"):
+        raise ValueError(f"Unsupported kv_quant: {kv_quant}")
+    if reasoning not in ("off", "on", "auto"):
+        raise ValueError(f"Unsupported reasoning mode: {reasoning}")
+    phys = max(1, min(int(specs.get("physicalCores") or 4), 8))
+    ram = specs.get("ramTotalGb")
+    gpu_backend = specs.get("gpuBackend")
+    has_gpu = bool(gpu_backend)
+
+    if profile == "auto":
+        chosen_threads = phys
+        chosen_ctx = 2048 if (ram is None or float(ram) < 11.0) else 4096
+        # On CPU, q8_0 KV cache adds prefill dequant/quant overhead; only enable below ~6.5 GiB.
+        chosen_kv = "q8_0" if (ram is not None and float(ram) < 6.5 and not has_gpu) else "f16"
+        chosen_ngl: int | None = 99 if has_gpu else None
+    elif profile == "cpu-fast":
+        chosen_threads = phys
+        chosen_ctx = 2048
+        chosen_kv = "f16"
+        chosen_ngl = 0 if has_gpu else None
+    elif profile == "low-ram":
+        chosen_threads = phys
+        chosen_ctx = 1536
+        chosen_kv = "q8_0"
+        chosen_ngl = 0 if has_gpu else None
+    elif profile == "balanced":
+        chosen_threads = phys
+        chosen_ctx = 4096
+        chosen_kv = "f16"
+        chosen_ngl = 99 if has_gpu else None
+    else:  # "gpu"
+        chosen_threads = min(phys, 4)
+        chosen_ctx = 4096
+        chosen_kv = "f16"
+        chosen_ngl = 99
+
+    if threads is not None:
+        chosen_threads = max(1, min(int(threads), 32))
+    if ctx_size is not None:
+        chosen_ctx = max(512, min(int(ctx_size), 32768))
+    if gpu_layers is not None:
+        chosen_ngl = max(0, int(gpu_layers))
+    if kv_quant is not None:
+        chosen_kv = kv_quant
+
+    return {
+        "profile": profile,
+        "ctxSize": chosen_ctx,
+        "threads": chosen_threads,
+        "threadsBatch": chosen_threads,
+        "flashAttn": "on",
+        "kvQuant": chosen_kv,
+        "gpuLayers": chosen_ngl,
+        "gpuBackend": gpu_backend,
+        "reasoning": reasoning,
+    }
+
+
+def build_llama_server_command(
+    llama_server: Path,
+    model_path: Path,
+    port: int,
+    plan: dict[str, Any],
+) -> list[str]:
+    """Construct the llama-server CLI invocation from a resolved inference plan."""
+    cmd = [
+        str(llama_server),
+        "--model", str(model_path),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--alias", LOCAL_MODEL_ALIAS,
+        "--ctx-size", str(plan["ctxSize"]),
+        "--parallel", "1",
+        "--threads", str(plan["threads"]),
+        "--threads-batch", str(plan["threadsBatch"]),
+        "--flash-attn", str(plan["flashAttn"]),
+        "--jinja",
+        "--reasoning", str(plan["reasoning"]),
+        "--no-webui",
+        "--no-warmup",
+    ]
+    if plan.get("kvQuant") and plan["kvQuant"] != "f16":
+        cmd += ["--cache-type-k", str(plan["kvQuant"]), "--cache-type-v", str(plan["kvQuant"])]
+    if plan.get("gpuLayers") is not None:
+        cmd += ["--n-gpu-layers", str(plan["gpuLayers"])]
+    return cmd
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="LinguaPlay lean local live voice agent service")
     p.add_argument("--host", default="127.0.0.1")
@@ -2808,6 +3026,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--local-model", type=Path, help="Launch a private llama-server with this GGUF")
     p.add_argument("--llama-server", type=Path, help="llama-server executable (default: search PATH)")
     p.add_argument("--llama-port", type=int, default=8081, help="Loopback port for the managed llama-server")
+    p.add_argument("--inference-profile", choices=INFERENCE_PROFILES, default="auto",
+                   help="Device-aware llama-server serving profile (default: auto)")
+    p.add_argument("--ctx-size", type=int, default=None, help="Override managed llama-server context window")
+    p.add_argument("--llama-threads", type=int, default=None, help="Override managed llama-server CPU threads")
+    p.add_argument("--gpu-layers", type=int, default=None, help="Override managed llama-server -ngl layer offload")
+    p.add_argument("--kv-quant", choices=("f16", "q8_0"), default=None, help="Override managed llama-server KV cache precision")
+    p.add_argument("--reasoning", choices=("off", "on", "auto"), default="off",
+                   help="Control thinking tokens on Qwen3/3.5 models (default: off)")
+    p.add_argument("--inspect-device", action="store_true",
+                   help="Print detected hardware specs and inference profile plans, then exit")
     p.add_argument("--models-dir", type=Path, default=None)
     p.add_argument("--piper-model", default=None)
     p.add_argument("--stt-model", default="tiny.en")
@@ -2820,11 +3048,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-audio", action="store_true", help="Run WebSocket/LLM service without PipeWire mic/TTS")
     p.add_argument("--allowed-origin", action="append", default=[])
     args = p.parse_args(argv)
+    llama_bin_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    if args.inspect_device:
+        if args.llama_server:
+            args.llama_server = args.llama_server.expanduser().resolve()
+        else:
+            found = shutil.which(llama_bin_name) or shutil.which("llama-server")
+            args.llama_server = Path(found).expanduser().resolve() if found else None
+        return args
     if args.local_model:
         args.local_model = args.local_model.expanduser().resolve()
         if not args.local_model.is_file():
             p.error("--local-model must point to a GGUF file")
-        executable = args.llama_server or shutil.which("llama-server")
+        executable = args.llama_server or shutil.which(llama_bin_name) or shutil.which("llama-server")
         args.llama_server = Path(executable).expanduser().resolve() if executable else None
         if not args.llama_server or not args.llama_server.is_file() or not os.access(args.llama_server, os.X_OK):
             p.error("Install llama-server or provide an executable with --llama-server")
@@ -2876,10 +3112,27 @@ async def managed_llm(args: argparse.Namespace, stop: asyncio.Event):
     popen_extra: dict[str, Any] = {}
     if sys.platform == "win32":
         popen_extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    specs = detect_device_specs(args.llama_server)
+    plan = resolve_inference_plan(
+        args.inference_profile,
+        specs,
+        ctx_size=args.ctx_size,
+        threads=args.llama_threads,
+        gpu_layers=args.gpu_layers,
+        kv_quant=args.kv_quant,
+        reasoning=args.reasoning,
+    )
+    args.resolved_inference_profile = plan["profile"]
+    args.resolved_ctx_size = plan["ctxSize"]
+    llama_cmd = build_llama_server_command(args.llama_server, args.local_model, args.llama_port, plan)
+    print(
+        f"[LinguaPlay Voice Agent] Local LLM profile={plan['profile']} ctx={plan['ctxSize']} "
+        f"threads={plan['threads']} fa={plan['flashAttn']} kv={plan['kvQuant']} "
+        f"gpu={plan['gpuBackend'] or 'cpu'} ngl={plan['gpuLayers']}",
+        flush=True,
+    )
     process = await asyncio.create_subprocess_exec(
-        str(args.llama_server), "--model", str(args.local_model),
-        "--host", "127.0.0.1", "--port", str(args.llama_port), "--alias", LOCAL_MODEL_ALIAS,
-        "--ctx-size", "4096", "--parallel", "1", "--jinja", "--no-webui", "--no-warmup",
+        *llama_cmd,
         env=env, stdin=subprocess.DEVNULL, **popen_extra,
     )
     try:
@@ -2928,6 +3181,8 @@ async def serve_voice_agent(args: argparse.Namespace, stop: asyncio.Event, model
         barge_in_boost=args.barge_in_boost,
         allow_barge_in=not args.no_barge_in,
         allowed_origins=set(args.allowed_origin),
+        inference_profile=getattr(args, "resolved_inference_profile", None),
+        ctx_size=getattr(args, "resolved_ctx_size", None),
     )
     tasks = []
     try:
@@ -2961,6 +3216,23 @@ async def _run_cli(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.inspect_device:
+        specs = detect_device_specs(args.llama_server)
+        selected = resolve_inference_plan(
+            args.inference_profile,
+            specs,
+            ctx_size=args.ctx_size,
+            threads=args.llama_threads,
+            gpu_layers=args.gpu_layers,
+            kv_quant=args.kv_quant,
+            reasoning=args.reasoning,
+        )
+        profiles = {
+            name: resolve_inference_plan(name, specs, reasoning=args.reasoning)
+            for name in INFERENCE_PROFILES
+        }
+        print(json.dumps({"device": specs, "selected": selected, "profiles": profiles}, indent=2))
+        return 0
     asyncio.run(_run_cli(args))
     return 0
 

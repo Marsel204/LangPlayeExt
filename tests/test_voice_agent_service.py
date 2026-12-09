@@ -701,6 +701,8 @@ http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_for
                     health = json.load(result)
                 self.assertEqual(health['llmModel'], svc.LOCAL_MODEL_ALIAS)
                 self.assertEqual(health['llmUrl'], f'http://127.0.0.1:{model_port}/v1')
+                self.assertEqual(health['inferenceProfile'], 'auto')
+                self.assertIn(health['ctxSize'], (2048, 4096))
                 with self.assertRaises(urllib.error.HTTPError) as denied:
                     urllib.request.urlopen(f'http://127.0.0.1:{model_port}/v1/models', timeout=2)
                 self.assertEqual(denied.exception.code, 401)
@@ -1343,6 +1345,138 @@ http.server.HTTPServer((flag('--host'), int(flag('--port'))), Handler).serve_for
             audio.stop_speaking()
             self.assertEqual(out_state['aborted'], 1)
             self.assertFalse(audio._speaking.is_set())
+
+
+class DeviceInferenceProfileTests(unittest.TestCase):
+    def test_resolve_inference_plan_adapts_to_device_specs(self):
+        laptop_cpu = {'physicalCores': 4, 'logicalCpus': 8, 'ramTotalGb': 7.45, 'gpuBackend': None}
+        auto_laptop = svc.resolve_inference_plan('auto', laptop_cpu)
+        self.assertEqual(auto_laptop['ctxSize'], 2048)
+        self.assertEqual(auto_laptop['threads'], 4)
+        self.assertEqual(auto_laptop['threadsBatch'], 4)
+        self.assertEqual(auto_laptop['flashAttn'], 'on')
+        self.assertEqual(auto_laptop['kvQuant'], 'f16')
+        self.assertIsNone(auto_laptop['gpuLayers'])
+        self.assertEqual(auto_laptop['reasoning'], 'off')
+
+        tiny_ram = {'physicalCores': 2, 'logicalCpus': 4, 'ramTotalGb': 4.0, 'gpuBackend': None}
+        self.assertEqual(svc.resolve_inference_plan('auto', tiny_ram)['kvQuant'], 'q8_0')
+
+        gpu_box = {'physicalCores': 8, 'logicalCpus': 16, 'ramTotalGb': 16.0, 'gpuBackend': 'vulkan'}
+        auto_gpu = svc.resolve_inference_plan('auto', gpu_box)
+        self.assertEqual(auto_gpu['ctxSize'], 4096)
+        self.assertEqual(auto_gpu['gpuLayers'], 99)
+        self.assertEqual(auto_gpu['kvQuant'], 'f16')
+
+        cpu_forced = svc.resolve_inference_plan('cpu-fast', gpu_box)
+        self.assertEqual(cpu_forced['gpuLayers'], 0)
+        self.assertEqual(cpu_forced['ctxSize'], 2048)
+
+        low_ram = svc.resolve_inference_plan('low-ram', laptop_cpu, ctx_size=1024, threads=2)
+        self.assertEqual(low_ram['ctxSize'], 1024)
+        self.assertEqual(low_ram['threads'], 2)
+        self.assertEqual(low_ram['kvQuant'], 'q8_0')
+
+    def test_build_llama_server_command_and_inspect_device_cli(self):
+        llama = Path('/tmp/llama-server')
+        model = Path('/tmp/model.gguf')
+        cpu_plan = svc.resolve_inference_plan(
+            'auto',
+            {'physicalCores': 4, 'logicalCpus': 8, 'ramTotalGb': 7.45, 'gpuBackend': None},
+        )
+        cmd_cpu = svc.build_llama_server_command(llama, model, 8081, cpu_plan)
+        self.assertIn('--threads', cmd_cpu)
+        self.assertEqual(cmd_cpu[cmd_cpu.index('--threads') + 1], '4')
+        self.assertEqual(cmd_cpu[cmd_cpu.index('--ctx-size') + 1], '2048')
+        self.assertEqual(cmd_cpu[cmd_cpu.index('--flash-attn') + 1], 'on')
+        self.assertEqual(cmd_cpu[cmd_cpu.index('--reasoning') + 1], 'off')
+        self.assertNotIn('--cache-type-k', cmd_cpu)
+        self.assertNotIn('--n-gpu-layers', cmd_cpu)
+
+        low_plan = svc.resolve_inference_plan(
+            'low-ram',
+            {'physicalCores': 4, 'logicalCpus': 8, 'ramTotalGb': 7.45, 'gpuBackend': 'vulkan'},
+        )
+        cmd_low = svc.build_llama_server_command(llama, model, 8081, low_plan)
+        self.assertEqual(cmd_low[cmd_low.index('--cache-type-k') + 1], 'q8_0')
+        self.assertEqual(cmd_low[cmd_low.index('--cache-type-v') + 1], 'q8_0')
+        self.assertEqual(cmd_low[cmd_low.index('--n-gpu-layers') + 1], '0')
+
+        inspect = subprocess.run(
+            [sys.executable, str(ROOT / 'native/voice_agent_service.py'), '--inspect-device'],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        payload = json.loads(inspect.stdout)
+        self.assertIn('device', payload)
+        self.assertEqual(payload['selected']['profile'], 'auto')
+        self.assertEqual(set(payload['profiles']), set(svc.INFERENCE_PROFILES))
+
+    def test_install_host_forwards_inference_profile_options(self):
+        ext_id = 'abcdefghijklmnopabcdefghijklmnop'
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as one, socket.socket() as two:
+            base = Path(temp)
+            one.bind(('127.0.0.1', 0))
+            two.bind(('127.0.0.1', 0))
+            agent_port, model_port = one.getsockname()[1], two.getsockname()[1]
+            one.close()
+            two.close()
+            model = base / 'model.gguf'
+            model.touch()
+            marker = base / 'llama-args.json'
+            mock_binary = base / 'llama-server'
+            mock_binary.write_text(
+                f'#!{sys.executable}\n'
+                f'import json, sys; from pathlib import Path\n'
+                f'Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]))\n'
+                f'raise SystemExit(7)\n'
+            )
+            mock_binary.chmod(0o700)
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--agent-no-audio', '--agent-port', str(agent_port),
+                '--extension-id', ext_id, '--install-dir', str(base / 'native'),
+                '--state-dir', str(base / 'state'), '--user-data-dir', str(base / 'browser'),
+                '--agent-local-model', str(model), '--agent-llama-server', str(mock_binary),
+                '--agent-llama-port', str(model_port),
+                '--agent-inference-profile', 'low-ram', '--agent-ctx-size', '1536',
+                '--agent-llama-threads', '2',
+            ], check=True, stdout=subprocess.DEVNULL)
+            req = io.BytesIO()
+            native_host.write_message(req, {'action': 'ensure_voice_agent', 'port': agent_port})
+            res = subprocess.run([str(base / 'native/launch-server'), f'chrome-extension://{ext_id}/'],
+                                 input=req.getvalue(), capture_output=True, timeout=15, check=True)
+            started = native_host.read_message(io.BytesIO(res.stdout))
+            self.assertFalse(started['success'])
+            llama_args = json.loads(marker.read_text())
+            self.assertEqual(llama_args[llama_args.index('--ctx-size') + 1], '1536')
+            self.assertEqual(llama_args[llama_args.index('--threads') + 1], '2')
+            self.assertEqual(llama_args[llama_args.index('--cache-type-k') + 1], 'q8_0')
+            self.assertEqual(llama_args[llama_args.index('--reasoning') + 1], 'off')
+
+            # Re-running with --voice-agent --agent-inference-profile updates the existing local model config
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--extension-id', ext_id,
+                '--install-dir', str(base / 'native'), '--state-dir', str(base / 'state'),
+                '--user-data-dir', str(base / 'browser'),
+                '--agent-inference-profile', 'cpu-fast', '--agent-ctx-size', '2048',
+            ], check=True, stdout=subprocess.DEVNULL)
+            updated_cfg = json.loads((base / 'native/config.json').read_text())
+            self.assertEqual(updated_cfg['agent_local_llm']['inference_profile'], 'cpu-fast')
+            self.assertEqual(updated_cfg['agent_local_llm']['ctx_size'], 2048)
+
+            # Re-running with --agent-local-model clears stale ctx/thread/kv overrides
+            subprocess.run([
+                sys.executable, str(ROOT / 'native/install_host.py'),
+                '--voice-agent', '--extension-id', ext_id,
+                '--install-dir', str(base / 'native'), '--state-dir', str(base / 'state'),
+                '--user-data-dir', str(base / 'browser'),
+                '--agent-local-model', str(model), '--agent-llama-server', str(mock_binary),
+                '--agent-llama-port', str(model_port), '--agent-inference-profile', 'auto',
+            ], check=True, stdout=subprocess.DEVNULL)
+            reset_cfg = json.loads((base / 'native/config.json').read_text())
+            self.assertEqual(reset_cfg['agent_local_llm']['inference_profile'], 'auto')
+            self.assertNotIn('ctx_size', reset_cfg['agent_local_llm'])
 
 
 if __name__ == '__main__':

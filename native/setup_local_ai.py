@@ -548,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", type=Path, default=None, help="Python interpreter used to create the voice venv")
     parser.add_argument("--agent-port", type=int, default=8787)
     parser.add_argument("--llama-port", type=int, default=8081)
+    parser.add_argument("--inference-profile", choices=("auto", "cpu-fast", "low-ram", "balanced", "gpu"), default="auto",
+                        help="Device-aware llama-server serving profile (default: auto)")
     parser.add_argument("--install-dir", type=Path, default=None)
     parser.add_argument("--state-dir", type=Path, default=None)
     parser.add_argument("--user-data-dir", action="append", type=Path, default=None)
@@ -612,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
         "--agent-local-model", str(model_path),
         "--agent-llama-server", str(llama_bin),
         "--agent-llama-port", str(args.llama_port),
+        "--agent-inference-profile", str(args.inference_profile),
     ]
     if args.no_audio:
         install_cmd.append("--agent-no-audio")
@@ -630,6 +633,20 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     env["PATH"] = f"{llama_bin.parent}{os.pathsep}{env.get('PATH', os.defpath)}"
     subprocess.run(install_cmd, check=True, env=env)
+
+    try:
+        import voice_agent_service
+        specs = voice_agent_service.detect_device_specs(llama_bin)
+        plan = voice_agent_service.resolve_inference_plan(args.inference_profile, specs)
+        print(
+            f"  Device profile: cores={specs['physicalCores']}/{specs['logicalCpus']} "
+            f"ram={specs['ramTotalGb']}GB gpu={plan['gpuBackend'] or 'cpu'} -> "
+            f"profile={plan['profile']} ctx={plan['ctxSize']} threads={plan['threads']} "
+            f"fa={plan['flashAttn']} kv={plan['kvQuant']} ngl={plan['gpuLayers']}",
+            flush=True,
+        )
+    except Exception:
+        pass
 
     print("\nLinguaPlay local AI (v6) setup is complete!", flush=True)
     print("Return to LinguaPlay Settings → AI tutor → Live voice agent:", flush=True)

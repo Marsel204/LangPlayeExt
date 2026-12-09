@@ -196,6 +196,15 @@ def ensure_voice_agent(config, config_path=None):
                 model_port = available_model_port(model_port, port)
             cmd += ['--local-model', local_llm['model'], '--llama-server', executable,
                     '--llama-port', str(model_port)]
+            for cfg_key, cli_flag in (
+                ('inference_profile', '--inference-profile'),
+                ('ctx_size', '--ctx-size'),
+                ('llama_threads', '--llama-threads'),
+                ('gpu_layers', '--gpu-layers'),
+                ('kv_quant', '--kv-quant'),
+            ):
+                if local_llm.get(cfg_key) is not None:
+                    cmd += [cli_flag, str(local_llm[cfg_key])]
         else:
             if config.get('agent_llm_url'):
                 cmd += ['--llm-url', str(config['agent_llm_url'])]
