@@ -67,6 +67,12 @@ def main(argv=None):
     parser.add_argument('--agent-local-model', type=Path, help='GGUF to serve locally when the Live Voice Agent starts')
     parser.add_argument('--agent-llama-server', type=Path, help='Path to llama-server for the local GGUF (defaults to PATH)')
     parser.add_argument('--agent-llama-port', type=int, help='Loopback port for the local GGUF server (default 8081)')
+    parser.add_argument('--agent-inference-profile', choices=('auto', 'cpu-fast', 'low-ram', 'balanced', 'gpu'), default=None,
+                        help='Device-aware llama-server serving profile (default: auto)')
+    parser.add_argument('--agent-ctx-size', type=int, default=None, help='Override llama-server context window')
+    parser.add_argument('--agent-llama-threads', type=int, default=None, help='Override llama-server CPU threads')
+    parser.add_argument('--agent-gpu-layers', type=int, default=None, help='Override llama-server -ngl layer offload')
+    parser.add_argument('--agent-kv-quant', choices=('f16', 'q8_0'), default=None, help='Override llama-server KV cache precision')
     parser.add_argument('--agent-stt-model', default=None, help='faster-whisper model name (default tiny.en)')
     parser.add_argument('--agent-no-audio', action='store_true', help='Run the Live Voice Agent without local mic/TTS audio')
     parser.add_argument('--install-dir', type=Path, default=default_install)
@@ -105,8 +111,18 @@ def main(argv=None):
     existing = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
     previous = existing if (args.router_only or args.voice_agent) else {}
     local_llm = existing.get('agent_local_llm')
+    inference_overrides = (
+        ('inference_profile', args.agent_inference_profile),
+        ('ctx_size', args.agent_ctx_size),
+        ('llama_threads', args.agent_llama_threads),
+        ('gpu_layers', args.agent_gpu_layers),
+        ('kv_quant', args.agent_kv_quant),
+    )
     if args.agent_local_model:
         local_llm = {'model': str(args.agent_local_model), 'executable': str(args.agent_llama_server), 'port': llama_port}
+        for opt_key, opt_val in inference_overrides:
+            if opt_val is not None:
+                local_llm[opt_key] = opt_val
         try:
             from download_voice_model import verify_existing
             from voice_model_setup import default_model, file_stamp
@@ -123,6 +139,11 @@ def main(argv=None):
             pass
     elif args.voice_agent and args.agent_llm_url:
         local_llm = None
+    elif args.voice_agent and isinstance(local_llm, dict):
+        local_llm = dict(local_llm)
+        for opt_key, opt_val in inference_overrides:
+            if opt_val is not None:
+                local_llm[opt_key] = opt_val
     allowed = sorted(set(allowed + previous.get('allowed_origins', [])))
     config = {
         'server_path': str(args.server.resolve()) if args.server else previous.get('server_path'), 'python_path': previous.get('python_path', sys.executable),

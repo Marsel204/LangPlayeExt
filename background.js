@@ -605,9 +605,10 @@ function estimateLocalMessageTokens(message) {
   return Math.ceil(ascii / 3 + nonAscii * 1.2) + 12;
 }
 
-function budgetLocalMessages(messages, maxReplyTokens) {
+function budgetLocalMessages(messages, maxReplyTokens, ctxTokens = LOCAL_CTX_TOKENS) {
   if (!Array.isArray(messages) || messages.length <= 2) return messages;
-  const maxInputTokens = Math.max(512, LOCAL_CTX_TOKENS - maxReplyTokens - 128);
+  const effectiveCtx = Number.isInteger(ctxTokens) && ctxTokens >= 512 ? ctxTokens : LOCAL_CTX_TOKENS;
+  const maxInputTokens = Math.max(512, effectiveCtx - maxReplyTokens - 128);
   let split = 0;
   while (split < messages.length - 1 && messages[split].role === 'system') split++;
   const systemMsgs = messages.slice(0, split);
@@ -642,7 +643,7 @@ async function callLocalModelAi(messages, isJson = false, {sentenceExplanation =
   }
   const model = ready.llmModel || 'linguaplay-voice-q4-k-m';
   const maxReplyTokens = sentenceExplanation ? 1024 : 768;
-  const budgetedMessages = budgetLocalMessages(messages, maxReplyTokens);
+  const budgetedMessages = budgetLocalMessages(messages, maxReplyTokens, ready.ctxSize || LOCAL_CTX_TOKENS);
   const body = JSON.stringify({
     model,
     messages: budgetedMessages,
@@ -2137,7 +2138,8 @@ async function checkVoiceAgentHealth(healthUrl) {
     state: typeof data.state === 'string' ? data.state : 'idle',
     audio: data.audio === true,
     llmUrl: typeof data.llmUrl === 'string' ? data.llmUrl : '',
-    llmModel: typeof data.llmModel === 'string' ? data.llmModel : ''
+    llmModel: typeof data.llmModel === 'string' ? data.llmModel : '',
+    ctxSize: Number.isInteger(data.ctxSize) && data.ctxSize >= 512 ? data.ctxSize : null
   };
 }
 

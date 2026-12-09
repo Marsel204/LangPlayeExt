@@ -269,6 +269,7 @@ test('local AI mode routes hybrid and all-local tasks through the local voice ag
     linguaplay_local_ai_mode: 'hybrid'
   };
 
+  let healthCtxSize = null;
   const sandbox = {
     URL,
     AbortSignal,
@@ -283,7 +284,11 @@ test('local AI mode routes hybrid and all-local tasks through the local voice ag
         return {
           ok: true,
           status: 200,
-          json: async () => ({ ok: true, service: 'linguaplay-voice-agent', state: 'idle', audio: false, llmModel: 'linguaplay-voice-q4-k-m', localChat: true })
+          json: async () => ({
+            ok: true, service: 'linguaplay-voice-agent', state: 'idle', audio: false,
+            llmModel: 'linguaplay-voice-q4-k-m', localChat: true,
+            ...(healthCtxSize ? { ctxSize: healthCtxSize } : {})
+          })
         };
       }
       if (String(url).startsWith('http://127.0.0.1:8787/v1/chat/completions')) {
@@ -373,6 +378,13 @@ test('local AI mode routes hybrid and all-local tasks through the local voice ag
   assert.equal(lastLocalReq.body.messages[1].role, 'user');
   assert.ok(lastLocalReq.body.messages.length < longHistory.length, 'Oldest history turns must be trimmed');
   assert.ok(!lastLocalReq.body.messages.some(m => m.content.startsWith('Turn 1 ')), 'Oldest turn must be dropped');
+
+  // Smaller server ctxSize (2048) budgets tighter than default 4096
+  healthCtxSize = 2048;
+  const compactRes = await callAi({ messages: longHistory, isJson: false, task: 'study_chat' });
+  assert.equal(compactRes.success, true);
+  const compactReq = calls.filter(c => c.url.includes('/v1/chat/completions')).at(-1);
+  assert.ok(compactReq.body.messages.length < lastLocalReq.body.messages.length, '2048 ctxSize must keep fewer history turns than 4096');
 });
 
 test('voice trigger helpers normalize modes/keys, format labels, and match events', () => {
