@@ -189,6 +189,7 @@
   flex: none; width: 17px; height: 17px; fill: none; stroke: currentColor;
   stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
 }
+#linguaplay-yt-widget #linguaplay-bar-logo { color: #141619; }
 #linguaplay-yt-widget #linguaplay-reading-mode {
   width: 93px; min-width: 60px; height: 32px; background: #f0f0f2; padding-left: 8px;
 }
