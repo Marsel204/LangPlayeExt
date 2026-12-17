@@ -160,13 +160,46 @@
 .html5-video-player.ytp-autohide .ytp-chrome-bottom:has(#linguaplay-yt-controls :focus-visible) { opacity: 1; pointer-events: auto; }
 #linguaplay-yt-controls.linguaplay-generic-controls { position: absolute; right: 16px; bottom: 46px; z-index: 10001; height: 36px; padding: 0 4px; border-radius: 8px; background: #17191cd9; }
 .linguaplay-generic-controls :is(#linguaplay-toggle-trigger,#linguaplay-visibility-toggle) { width: 36px; }
-#linguaplay-yt-widget { position: absolute; bottom: 64px; right: 12px; z-index: 10002; max-width: calc(100% - 24px); }
+/* Light player controls stay independent of the dark study and subtitle panels. */
+#linguaplay-yt-widget {
+  position: absolute; bottom: 64px; right: 12px; z-index: 10002;
+  width: 350px; max-width: calc(100% - 32px); container-type: inline-size;
+  color-scheme: light; color: #17171a; font: 500 13px/1.3 system-ui, sans-serif; letter-spacing: -.012em;
+}
+#linguaplay-yt-widget:has(#linguaplay-voice-btn:not([data-voice-state="off"])) { width: 406px; }
 #linguaplay-yt-widget[hidden], #linguaplay-yt-widget.collapsed, #linguaplay-yt-widget [hidden] { display: none !important; }
-#linguaplay-yt-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 3px; width: max-content; max-width: 100%; padding: 4px; border: 1px solid #45434c; border-radius: 8px; background: #17191cf5; box-shadow: 0 8px 24px #0004; }
-#linguaplay-yt-widget .linguaplay-bar-btn { min-height: 32px; padding: 4px 8px; border: 0; background: transparent; font-size: 12px; }
-#linguaplay-voice-btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-#linguaplay-voice-btn .lp-voice-dot { width: 7px; height: 7px; border-radius: 50%; background: #7f7b87; flex: none; }
-#linguaplay-voice-btn[aria-pressed="true"] { background: #2b2638; color: #ece6ff; }
+#linguaplay-yt-bar, #linguaplay-yt-widget .linguaplay-more-actions {
+  box-sizing: border-box; background: #fdfdfd; border: 1px solid #00000017; border-radius: 11px;
+  box-shadow: 0 10px 32px #04050c40, 0 2px 7px #0002;
+}
+#linguaplay-yt-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 2px;
+  padding: 6px; font-size: 12.5px; font-weight: 550;
+}
+#linguaplay-yt-widget :is(button, summary, select) {
+  box-sizing: border-box; min-height: 32px; border: 0; border-radius: 7px;
+  background: transparent; color: inherit; padding: 4px 5px; cursor: pointer;
+}
+#linguaplay-yt-widget :is(button, summary, select):hover { background: #ededf0; }
+#linguaplay-yt-widget :is(button, summary, select):focus-visible { outline: 2px solid #5144b4; outline-offset: -2px; }
+#linguaplay-yt-widget .linguaplay-toolbar-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px;
+}
+#linguaplay-yt-widget svg {
+  flex: none; width: 17px; height: 17px; fill: none; stroke: currentColor;
+  stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+}
+#linguaplay-yt-widget #linguaplay-reading-mode {
+  width: 93px; min-width: 60px; height: 32px; background: #f0f0f2; padding-left: 8px;
+}
+#linguaplay-yt-widget #linguaplay-reading-mode:has(option[value="hidden"]:checked) { width: 120px; }
+#linguaplay-voice-btn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
+#linguaplay-voice-label { overflow: hidden; text-overflow: ellipsis; }
+#linguaplay-voice-btn .lp-voice-dot { width: 7px; height: 7px; border-radius: 50%; background: #bcbcc4; flex: none; }
+#linguaplay-voice-btn[data-voice-state="off"] .lp-voice-dot,
+#linguaplay-yt-widget #linguaplay-voice-btn:not([data-voice-state="off"]) svg { display: none; }
+#linguaplay-yt-widget #linguaplay-voice-btn[aria-pressed="true"],
+#linguaplay-more-menu[open] > #linguaplay-more-trigger { background: #1d1d21; color: white; }
 #linguaplay-voice-btn[data-voice-state="listening"] .lp-voice-dot { background: #34d399; }
 #linguaplay-voice-btn[data-voice-state="hearing"] .lp-voice-dot { background: #f472b6; box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.28); }
 #linguaplay-voice-btn[data-voice-state="thinking"] .lp-voice-dot,
@@ -174,22 +207,46 @@
 #linguaplay-voice-btn[data-voice-state="starting"] .lp-voice-dot { background: #fbbf24; }
 #linguaplay-voice-btn[data-voice-state="speaking"] .lp-voice-dot { background: #c4b5fd; box-shadow: 0 0 0 3px rgba(196, 181, 253, 0.28); }
 #linguaplay-voice-btn[data-voice-state="error"] .lp-voice-dot { background: #f87171; }
-#linguaplay-yt-widget #linguaplay-reading-mode { width: 112px; min-width: 0; max-width: 35vw; height: 32px; min-height: 32px; padding: 4px 6px; border: 0; font-size: 12px; color: #d6c9f3; cursor: pointer; }
-#linguaplay-yt-widget .linguaplay-toolbar-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; box-sizing: border-box; width: 30px; height: 32px; min-height: 32px; padding: 6px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
-#linguaplay-yt-widget svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-#linguaplay-bar-logo { font-weight: 600; }
-#linguaplay-more-menu { position: relative; margin: 0; }
+#linguaplay-more-menu { flex: none; margin: 0; }
 #linguaplay-more-trigger { list-style: none; }
 #linguaplay-more-trigger::-webkit-details-marker { display: none; }
-#linguaplay-more-trigger:hover, #linguaplay-more-menu[open] > summary { background: #37323f; }
-#linguaplay-more-trigger:focus-visible { outline: 2px solid #dfd3ff; outline-offset: 3px; }
-#linguaplay-yt-widget .linguaplay-more-actions { position: absolute; right: 0; bottom: calc(100% + 10px); width: 190px; padding: 4px; border: 1px solid #45434c; border-radius: 8px; background: #17191c; box-shadow: 0 8px 24px #0004; }
-#linguaplay-yt-widget .linguaplay-more-actions button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 34px; padding: 6px 10px; border: 0; background: transparent; text-align: left; font-size: 12px; white-space: nowrap; }
-#linguaplay-yt-widget .linguaplay-more-actions button:hover { background: #37323f; }
-#linguaplay-yt-widget .linguaplay-more-actions { width: 230px; }
-#linguaplay-yt-widget .linguaplay-more-actions kbd { min-width: 18px; padding: 1px 5px; border: 1px solid #55525c; border-radius: 4px; color: #c9c5d0; font: 11px/1.4 ui-monospace, monospace; text-align: center; }
-#linguaplay-yt-widget .linguaplay-more-actions button[aria-pressed="true"] { background: #2b3a55; color: #dbe7ff; }
-#linguaplay-yt-widget .linguaplay-more-actions button[aria-pressed="true"]::after { content: "on"; margin-left: 6px; font-size: 11px; color: #9ec1ff; }
+#linguaplay-yt-widget .linguaplay-more-actions {
+  position: absolute; right: clamp(0px, 100% - 284px, 34px); bottom: calc(100% + 8px);
+  width: min(284px, 100%); padding: 5px; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; font-size: 13px; font-weight: 500;
+}
+#linguaplay-yt-widget .linguaplay-more-actions button {
+  display: flex; align-items: center; gap: 11px; width: 100%; min-height: 35px;
+  padding: 6px 10px; text-align: left; white-space: normal;
+}
+#linguaplay-yt-widget .linguaplay-more-actions svg { width: 16px; height: 16px; color: #54545e; }
+#linguaplay-yt-widget .linguaplay-more-actions svg + svg { margin-left: auto; width: 14px; height: 14px; }
+#linguaplay-yt-widget .lp-menu-divider { height: 1px; margin: 4px -5px; background: #e7e7eb; }
+#linguaplay-yt-widget kbd {
+  box-sizing: border-box; flex: none; margin-left: auto; min-width: 20px; height: 20px; padding: 0;
+  border: 1px solid #dedee2; border-radius: 5px; background: #fafafa; color: #63636c;
+  font: 550 11px/18px system-ui, sans-serif; text-align: center; box-shadow: 0 1px 1px #0000000a;
+}
+#linguaplay-repeat-btn kbd { margin-right: 38px; }
+#linguaplay-yt-widget .lp-menu-switch {
+  box-sizing: border-box; flex: none; display: flex; width: 27px; height: 16px;
+  border-radius: 16px; background: #898993; padding: 2px;
+}
+#linguaplay-highlight-btn .lp-menu-switch { margin-left: auto; }
+#linguaplay-yt-widget .lp-menu-switch::after {
+  content: ""; width: 12px; height: 12px; background: white; border-radius: 50%; box-shadow: 0 1px 3px #0002;
+}
+#linguaplay-yt-widget [aria-pressed="true"] .lp-menu-switch { justify-content: flex-end; background: #1d1d21; }
+@container (max-width: 332px) {
+  #linguaplay-yt-widget .linguaplay-toolbar-icon { width: 26px; }
+  #linguaplay-yt-bar { font-size: 12px; padding-inline: 3px; }
+  #linguaplay-yt-widget .linguaplay-bar-btn { padding-inline: 3px; }
+}
+@container (max-width: 290px) {
+  #linguaplay-yt-widget #linguaplay-voice-btn svg { display: none; }
+  #linguaplay-yt-widget .linguaplay-more-actions button { gap: 6px; padding-inline: 5px; font-size: 12px; }
+  #linguaplay-repeat-btn kbd { margin-right: 33px; }
+}
 
 /* Single study surface, matching the current LangPlay drawer. */
 #linguaplay-yt-drawer, #linguaplay-subtitle-panel {

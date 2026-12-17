@@ -4206,6 +4206,15 @@ Respond in JSON only:
     updateWidgetState();
   }
 
+  function fitMoreMenu() {
+    if (!playerUI?.moreMenu.open) return;
+    const { widget, player, moreMenu } = playerUI;
+    const available = widget.getBoundingClientRect().top - player.getBoundingClientRect().top - 16;
+    const height = Math.max(48, available) + 'px';
+    const actions = moreMenu.querySelector('.linguaplay-more-actions');
+    if (actions.style.maxHeight !== height) actions.style.maxHeight = height;
+  }
+
   function ensurePlayerControls() {
     if (!playerUI) return;
     ensureDrawerPlacement();
@@ -4241,6 +4250,7 @@ Respond in JSON only:
       if (!controls.classList.contains('linguaplay-generic-controls')) controls.classList.add('linguaplay-generic-controls');
       if (widget.style.bottom !== '96px') widget.style.bottom = '96px';
       if (widget.style.right !== '16px') widget.style.right = '16px';
+      fitMoreMenu();
       if (!playerUI.subStatusBadge.textContent) playerUI.subStatusBadge.textContent = 'Subtitles';
       return;
     }
@@ -4270,6 +4280,7 @@ Respond in JSON only:
     const right = `${Math.max(12, playerBounds.right - barBounds.right)}px`;
     if (widget.style.bottom !== bottom) widget.style.bottom = bottom;
     if (widget.style.right !== right) widget.style.right = right;
+    fitMoreMenu();
   }
 
   // ── Inject LinguaPlay Interface on YouTube ──
@@ -4346,19 +4357,47 @@ Respond in JSON only:
           <option value="hidden">Japanese only</option>
         </select>
         <button type="button" class="linguaplay-bar-btn" id="linguaplay-jimaku-btn" aria-controls="linguaplay-subtitle-panel" title="Subtitle sources, timing, size, position and opacity">Subtitles</button>
-        <button type="button" class="linguaplay-bar-btn" id="linguaplay-voice-btn" aria-pressed="false" data-voice-state="off" title="Start Live Sensei voice agent"><span class="lp-voice-dot" aria-hidden="true"></span><span id="linguaplay-voice-label">Live</span></button>
+        <button type="button" class="linguaplay-bar-btn" id="linguaplay-voice-btn" aria-pressed="false" data-voice-state="off" title="Start Live Sensei voice agent"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1m-7 8v4"/></svg><span class="lp-voice-dot" aria-hidden="true"></span><span id="linguaplay-voice-label">Live</span></button>
         <details id="linguaplay-more-menu">
           <summary id="linguaplay-more-trigger" class="linguaplay-toolbar-icon" aria-label="More LinguaPlay controls" title="More controls">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
           </summary>
           <div class="linguaplay-more-actions">
-            <button type="button" id="linguaplay-repeat-btn" title="Replay the current line (R)">Repeat current line <kbd>R</kbd></button>
-            <button type="button" id="linguaplay-loop-btn" aria-pressed="false" title="Replay the current line until turned off (Q)">Loop current line <kbd>Q</kbd></button>
-            <button type="button" id="linguaplay-autopause-btn" aria-pressed="false" title="Pause when each line ends (A)">Pause after each line <kbd>A</kbd></button>
-            <button type="button" id="linguaplay-highlight-btn" aria-pressed="true" title="Underline learning words">Highlight learning words</button>
-            <button type="button" id="linguaplay-upload-sub-btn">Import subtitles…</button>
-            <button type="button" id="linguaplay-fetch-lyrics-btn">Find lyrics…</button>
-            <button type="button" id="linguaplay-open-settings-btn">Extension settings</button>
+            <button type="button" id="linguaplay-repeat-btn" title="Replay the current line (R)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.2 9.3a9 9 0 1 1 .8 7"/></svg>
+              Repeat current line <kbd>R</kbd>
+            </button>
+            <button type="button" id="linguaplay-loop-btn" aria-pressed="false" title="Replay the current line until turned off (Q)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 2 3.5 3.5L16 9M3 13V9.5a4 4 0 0 1 4-4h12M8 22l-3.5-3.5L8 15m13-4v3.5a4 4 0 0 1-4 4H5"/></svg>
+              Loop current line <kbd>Q</kbd>
+              <span class="lp-menu-switch" aria-hidden="true"></span>
+            </button>
+            <button type="button" id="linguaplay-autopause-btn" aria-pressed="false" title="Pause when each line ends (A)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.25"/><path d="M10 8.5v7m4-7v7"/></svg>
+              Pause after each line <kbd>A</kbd>
+              <span class="lp-menu-switch" aria-hidden="true"></span>
+            </button>
+            <div class="lp-menu-divider" aria-hidden="true"></div>
+            <button type="button" id="linguaplay-highlight-btn" aria-pressed="true" title="Underline learning words">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 16-2 5 5-2m-3-3 3 3 3-1 10-10a2 2 0 0 0 0-3l-2-2a2 2 0 0 0-3 0L6 13zM7 12l5 5m2 4h7"/></svg>
+              Highlight learning words
+              <span class="lp-menu-switch" aria-hidden="true"></span>
+            </button>
+            <div class="lp-menu-divider" aria-hidden="true"></div>
+            <button type="button" id="linguaplay-upload-sub-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M12 16V3m-5 5 5-5 5 5"/></svg>
+              Import subtitles…
+            </button>
+            <button type="button" id="linguaplay-fetch-lyrics-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17V5l12-2v12M9 9l12-2"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="18" cy="15.5" rx="3" ry="2.5"/></svg>
+              Find lyrics…
+            </button>
+            <div class="lp-menu-divider" aria-hidden="true"></div>
+            <button type="button" id="linguaplay-open-settings-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.3 3 .4-1h4.6l.6 2.2 1.9 1.1 2.2-.6 2.3 4-1.6 1.6v3.4l1.6 1.6-2.3 4-2.2-.6-1.9 1.1-.6 2.2H9.7l-.6-2.2-1.9-1.1-2.2.6-2.3-4 1.6-1.6v-3.4L2.7 8.7l2.3-4 2.2.6 1.9-1.1z"/><circle cx="12" cy="12" r="3.5"/></svg>
+              Extension settings
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4h7v7m0-7L9 15M9 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+            </button>
           </div>
         </details>
         <button type="button" class="linguaplay-toolbar-icon" id="linguaplay-collapse-btn" title="Close controls" aria-label="Close LinguaPlay controls">
@@ -4393,6 +4432,7 @@ Respond in JSON only:
     const moreMenu = widget.querySelector('#linguaplay-more-menu');
     readingSelect.value = readingMode;
     playerUI = { player: moviePlayer, controls, widget, overlay, visibilityToggle, subStatusBadge, settingsToggle, readingSelect, moreMenu };
+    moreMenu.addEventListener('toggle', fitMoreMenu);
     moreMenu.querySelectorAll('button').forEach(button => button.addEventListener('click', () => { moreMenu.open = false; }));
 
     // 4. Translation Panel (Defaults to Native Sidebar or Body)

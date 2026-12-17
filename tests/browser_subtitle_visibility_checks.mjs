@@ -336,6 +336,23 @@ export async function checkSubtitleVisibility({ root, evaluate, rpc, sessionId, 
     const screenshot = await rpc('Page.captureScreenshot', {format:'png'},sessionId);
     await writeFile(process.env.VISIBILITY_PANEL_SCREENSHOT_PATH.replace(/\.png$/, '-more.png'),Buffer.from(screenshot.data,'base64'));
   }
+  // Keep all actions reachable when the player is shorter than the open menu.
+  assert.equal(await evaluate(`(() => {
+    const player = document.getElementById('movie_player');
+    const menu = document.querySelector('.linguaplay-more-actions');
+    const last = document.getElementById('linguaplay-open-settings-btn');
+    player.style.height = '220px';
+    window.dispatchEvent(new Event('resize'));
+    const bounds = menu.getBoundingClientRect();
+    last.focus();
+    const item = last.getBoundingClientRect();
+    const fits = bounds.top >= player.getBoundingClientRect().top &&
+      bounds.bottom <= document.getElementById('linguaplay-yt-bar').getBoundingClientRect().top &&
+      item.top >= bounds.top && item.bottom <= bounds.bottom;
+    player.style.height = '';
+    window.dispatchEvent(new Event('resize'));
+    return fits;
+  })()`), true, 'Extension settings can receive focus inside a short player');
   await pressKey('Escape','Escape',27,'linguaplay-more-trigger');
   assert.equal(await evaluate('document.getElementById("linguaplay-more-menu").open'),false);
   assert.equal((await state()).toolbar,'flex','Escape closes More before the toolbar');
